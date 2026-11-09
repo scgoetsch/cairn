@@ -58,7 +58,7 @@ def refresh(clone: Path):
 def commit(clone: Path, msg: str):
     refresh(clone)
     run(clone, "git", "add", ".cairn")
-    run(clone, "git", "commit", "-q", "-m", msg)
+    run(clone, "git", "commit", "-q", "--allow-empty", "-m", msg)    # a side whose writes all failed
 
 
 def setup(tmp: Path, source: Path):
