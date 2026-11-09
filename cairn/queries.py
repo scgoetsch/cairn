@@ -159,6 +159,18 @@ _GO_ESCAPES = {"<": "\\u003c", ">": "\\u003e", "&": "\\u0026",
                "\u2028": "\\u2028", "\u2029": "\\u2029"}
 
 
+def allocator_seed(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """The allocator state in the seed format `init --seed` reads: every id ever issued and,
+    per parent, the last child number issued. It is what no JSONL export carries; tracked
+    beside the exports, it lets a fresh checkout rebuild the store without reissuing an id."""
+    used = [r[0] for r in conn.execute("SELECT id FROM used_ids ORDER BY id")]
+    counters = {r[0]: r[1] - 1 for r in conn.execute(
+        "SELECT parent_id, next_n FROM id_counters ORDER BY parent_id")}
+    meta = {r[0]: r[1] for r in conn.execute("SELECT key, value FROM meta")}
+    return {"used_ids": used, "child_counters": counters,
+            "bd_version": meta.get("bd_version"), "source": "cairn export --allocator"}
+
+
 def go_json(obj: Any) -> str:
     """One compact JSON line as Go's encoding/json writes it: bd escapes <, >, &
     and U+2028/U+2029. The five characters only occur inside strings, so the

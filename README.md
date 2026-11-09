@@ -47,6 +47,7 @@ cairn history --memory KEY [--limit N] [--kind KIND] [--json]  # its events, eac
 cairn prime [--budget BYTES]         # default 10000: what Claude Code shows of a hook in full
 cairn export [--include-memories | --all | --allocator | --events] [-o FILE]
 cairn import FILE [--interactions F] [--ledger F] [--hot F]   # build from files, no bd
+cairn merge [--keep mine|other] [--dry-run]     # during a git merge/rebase: join two clones' stores
 cairn seed-from-dolt BEADS_DIR [--dolt PATH] [-o FILE]        # allocator seed, see below
 cairn history-from-dolt BEADS_DIR --export F -o FILE [--interactions F] [--manifest F]
 cairn migrate                                                 # writable store -> this schema
@@ -268,8 +269,9 @@ a later export of one store is a string prefix of the new one, so the two are **
 store is **ahead** (writes not exported yet: the export refresh writes them), the store is
 **behind** (a pull brought another clone's work: `sync` rebuilds the database from the four files,
 which hold everything it has, and keeps the old one as `cairn.db.before-sync-<time>`), or they
-**diverged** (both clones wrote: refused, and `sync` says where the histories part). There is no
-merge; one side's writes are redone by hand. A fresh clone has no database at all and `sync`
+**diverged** (both clones wrote: refused, and `sync` says where the histories part; `cairn
+merge` joins them, below). After a merge, the other clone finds its own history inside the merged
+file (the fork, the merging clone's lines, then its own suffix byte for byte) and is **behind**. A fresh clone has no database at all and `sync`
 builds it, with the prefix `init` recorded in `.cairn/config.json` (or, failing that, the one
 prefix of the issue ids). Unmerged export files in git are never rebuilt from.
 
@@ -285,6 +287,39 @@ the deletion time of a forgotten key after a `sync`, and each memory's `created_
 the body, as the writer keeps it). A ledger
 given to `init --ledger` only fills keys the events never mention. A rebuild prints its warnings
 after the `Synced` line (`--json`: `warnings`).
+
+### Two clones that both wrote: `cairn merge`
+
+When both clones wrote between pulls, the `git pull` that meets them conflicts on the store files.
+`cairn merge`, run then (during the merge, rebase or cherry-pick), joins the two stores, or
+refuses the whole merge and writes nothing (since 0.9.0; workspace-d3ct.1, designed with
+grok-peer). The event history cannot be replayed into a store (`created` carries only the title
+and parent, `memory_set` the new body's hash, `comment_added` the comment's id), so this is a
+three-way merge of the four files, with git's merge base as the ancestor:
+
+- **events**: HEAD's lines byte for byte, then the other side's lines past the base. The base must
+  be a byte prefix of both sides, or it is no fork and nothing is done.
+- **issues**: a field only one side changed takes that side's value; notes that both sides only
+  appended to keep both tails (HEAD's first); labels, dependencies and comments merge as
+  three-way sets; `updated_at` takes the later; `status`, `closed_at` and `close_reason` move as
+  one group. Anything else both sides changed differently is a conflict, a claim included.
+- **conflicts that refuse**: a contested field; an issue created on both sides under one id (two
+  clones that both add a child to one parent take the same child number for certain); a delete
+  against an edit; a memory rewritten differently on both sides, or forgotten on one and rewritten
+  on the other; notes one side replaced. Each is named, with both values, and exit is 2.
+- `--keep mine` or `--keep other` settles contested plain fields and the status group with one
+  side's value, and says which; it never settles the others. `--dry-run` checks and reports.
+
+Before anything is written: the store must hold exactly one side's committed history (no
+unexported writes; in a rebase, the branch's tip counts); the merged files are built into a new
+database by the importer every rebuild uses, whose export must hold the merged history byte for
+byte, both sides' histories in order, every issue and memory of either side or the event that
+deleted it, every id either side issued, and pass `cairn check`. Then the new database replaces
+the old one under its write lock (kept as `cairn.db.before-merge-<time>`) and the four files are
+written from it and staged; continue the git operation. A later step of a rebase whose first
+step merged finds nothing new and writes the store's own files. The session hooks never merge:
+`sync` keeps refusing a divergence. `dev/merge-fuzz.py` runs random writes on two clones of a real
+store through a real `git pull` and checks the outcome against what the writes predict.
 
 `migrate` applies the numbered steps in `store.MIGRATIONS`. It holds the write
 lock, writes `cairn.db.v<N>.bak` first, runs every step in one transaction,

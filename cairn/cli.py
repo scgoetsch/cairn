@@ -24,9 +24,9 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from . import PROG, __version__, doltseed, memgraph, prime, shadow, sync as syncmod, timeutil
-from . import search as searchmod, stale as stalemod
+from . import merge as mergemod, search as searchmod, stale as stalemod
 from .importer import ENV_PREFIXES, SourceError, build_store, build_writable, read_jsonl
-from .queries import (LINKED_OMITS, Snapshot, check, events_lines, export_lines,
+from .queries import (LINKED_OMITS, allocator_seed, Snapshot, check, events_lines, export_lines,
                       history_events, memories, recall, stats)
 from .store import (GITIGNORE, STORE_DIRNAME, StoreError, db_path, find_store_dir,
                     get_meta, init_store, load_config, migrate, open_db, open_writable)
@@ -479,18 +479,6 @@ def cmd_prime(args, start: Path) -> int:
     return 0
 
 
-def allocator_seed(conn: sqlite3.Connection) -> Dict[str, Any]:
-    """The allocator state in the seed format `init --seed` reads: every id ever issued and,
-    per parent, the last child number issued. It is what no JSONL export carries; tracked
-    beside the exports, it lets a fresh checkout rebuild the store without reissuing an id."""
-    used = [r[0] for r in conn.execute("SELECT id FROM used_ids ORDER BY id")]
-    counters = {r[0]: r[1] - 1 for r in conn.execute(
-        "SELECT parent_id, next_n FROM id_counters ORDER BY parent_id")}
-    meta = {r[0]: r[1] for r in conn.execute("SELECT key, value FROM meta")}
-    return {"used_ids": used, "child_counters": counters,
-            "bd_version": meta.get("bd_version"), "source": "cairn export --allocator"}
-
-
 def cmd_export(args, start: Path) -> int:
     conn = connect(start)
     if args.events:
@@ -776,6 +764,45 @@ def cmd_sync(args, start: Path) -> int:
                 print(f"⚠ {warning}")
         else:
             print(f"Nothing to do: {result.state}, {result.detail}")
+    return 0
+
+
+def cmd_merge(args, start: Path) -> int:
+    store = store_dir_or_fail(start)
+    try:
+        result = mergemod.run_merge(store, keep=args.keep, dry_run=args.dry_run,
+                                    hot_path=store.parent / ".claude" / "memory-hot.txt")
+    except mergemod.MergeRefused as exc:
+        if args.json:
+            emit_json({"merged": False, "error": str(exc),
+                       "conflicts": [vars(c) for c in exc.conflicts]})
+            return 2
+        print(f"{PROG}: merge refused: {exc}", file=sys.stderr)
+        for c in exc.conflicts:
+            print(f"  ✗ {c.line()}", file=sys.stderr)
+        if any(c.keepable for c in exc.conflicts):
+            print("  `cairn merge --keep mine` or `--keep other` settles the ones not marked; the "
+                  "rest need one side changed by hand after aborting the git operation.", file=sys.stderr)
+        return 2
+    except StoreError as exc:
+        raise Refused(str(exc)) from exc
+    if args.json:
+        emit_json({"merged": result.applied or args.dry_run, "operation": result.operation,
+                   "mine": result.mine, "events_added": result.added_events,
+                   "kept": result.kept, "backup": str(result.backup) if result.backup else None,
+                   "warnings": list(result.warnings), "dry_run": args.dry_run})
+        return 0
+    what = "Would merge" if args.dry_run else "Merged"
+    print(f"{what} ({result.operation}; this store was {result.mine}): "
+          f"{result.added_events} events from the other side"
+          + (f"; the old database is {result.backup}" if result.backup else ""))
+    for k in result.kept:
+        print(f"  kept {k}")
+    for w in result.warnings:
+        print(f"⚠ {w}")
+    if result.applied:
+        print("The four store files are written and staged; continue the git operation "
+              "(git merge --continue / git rebase --continue).")
     return 0
 
 
@@ -1372,11 +1399,19 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_remember)
 
     p = sub.add_parser("sync", help="bring the store up to the tracked exports a pull brought in "
-                       "(a fresh clone builds it); refused when two clones both wrote")
+                       "(a fresh clone builds it); refused when two clones both wrote (see merge)")
     p.add_argument("--status", action="store_true",
                    help="say equal / ahead / behind / diverged; exit 1 behind, 2 diverged")
     p.add_argument("-q", "--quiet", action="store_true", help="print nothing on success")
     p.set_defaults(func=cmd_sync)
+
+    p = sub.add_parser("merge", help="join two clones' stores during the git merge or rebase "
+                       "that met them; all or nothing, refused on any contested change")
+    p.add_argument("--keep", choices=("mine", "other"),
+                   help="settle contested plain issue fields (and the status group) with this "
+                        "side's value; never id collisions, deletes, memory bodies or notes")
+    p.add_argument("--dry-run", action="store_true", help="check and report; write nothing")
+    p.set_defaults(func=cmd_merge)
 
     p = writer_parser("forget", "delete a memory")
     p.add_argument("key")
