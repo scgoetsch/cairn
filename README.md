@@ -317,7 +317,10 @@ byte, both sides' histories in order, every issue and memory of either side or t
 deleted it, every id either side issued, and pass `cairn check`. Then the new database replaces
 the old one under its write lock (kept as `cairn.db.before-merge-<time>`) and the four files are
 written from it and staged; continue the git operation. A later step of a rebase whose first
-step merged finds nothing new and writes the store's own files. The session hooks never merge:
+step merged finds nothing new and writes the store's own files; since the first step already took
+the whole branch's store history, a later commit that carried only store files is left empty, and
+git drops it (measured on two clones with the pipeline's hooks; nothing is lost, and a commit that
+also changed code keeps its code). The session hooks never merge:
 `sync` keeps refusing a divergence. `dev/merge-fuzz.py` runs random writes on two clones of a real
 store through a real `git pull` and checks the outcome against what the writes predict.
 

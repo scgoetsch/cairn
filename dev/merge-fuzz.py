@@ -3,9 +3,10 @@
 
 Each trial: a bare origin and two clones seeded with the four files of a real checkout's store,
 a few random writes on each clone (over a handful of shared issues, so they overlap), a commit
-on each, a merge on clone b. The expected outcome is worked out from the writes alone, not from
-the merge code: a conflict whenever both clones set the same field of one issue to different
-values (claims included), both created a child of one parent, both rewrote one memory key
+on each, a merge on clone b. The expected outcome is worked out from three snapshots (the store before
+the writes, and each clone's after), not from the merge code: a conflict whenever both clones
+moved one field of one issue off the base to different values (claims included), both made a
+new issue under one id (both added a child to one parent), both rewrote one memory key
 differently, or one deleted an issue the other changed. Then:
 
   expected clean  -> the merge succeeds, every write of both clones is in the result, and after
@@ -152,6 +153,51 @@ def expected_conflict(la, lb) -> bool:
     return bool((da & touched_b) | (db & touched_a))
 
 
+def snapshot(clone):
+    rows = [json.loads(l) for l in cairn(clone, "export", "--all").stdout.splitlines() if l]
+    return ({r["id"]: r for r in rows if r.get("_type") == "issue"},
+            {r["key"]: r["value"] for r in rows if r.get("_type") == "memory"})
+
+
+PLAIN = ("title", "description", "priority", "issue_type", "assignee", "defer_until", "started_at")
+
+
+def snapshot_conflict(base, fa, fb) -> list:
+    """Three-way conflicts from the three snapshots alone: a value both sides moved off the base
+    to different places; a delete against a change; one id two different new rows; one memory
+    key rewritten differently or forgotten against a rewrite. Notes: a conflict only when one
+    side did not just append."""
+    (bi, bm), (ai, am), (ci, cm) = base, fa, fb
+    out = []
+    for iid in set(bi) | set(ai) | set(ci):
+        b, a, c = bi.get(iid), ai.get(iid), ci.get(iid)
+        if b is None:
+            if a is not None and c is not None and a != c:
+                out.append(("same id", iid))
+            continue
+        if (a is None) != (c is None):
+            survivor = a if c is None else c
+            if survivor != b:
+                out.append(("delete vs change", iid))
+            continue
+        if a is None:
+            continue
+        for f in PLAIN:
+            if a.get(f) != b.get(f) and c.get(f) != b.get(f) and a.get(f) != c.get(f):
+                out.append((f, iid))
+        g = lambda r: (r.get("status"), r.get("closed_at"), r.get("close_reason"))
+        if g(a) != g(b) and g(c) != g(b) and g(a) != g(c):
+            out.append(("status", iid))
+        nb, na, nc = (b.get("notes") or ""), (a.get("notes") or ""), (c.get("notes") or "")
+        if na != nb and nc != nb and na != nc and not (na.startswith(nb) and nc.startswith(nb)):
+            out.append(("notes", iid))
+    for k in set(bm) | set(am) | set(cm):
+        b, a, c = bm.get(k), am.get(k), cm.get(k)
+        if a != b and c != b and a != c:
+            out.append(("memory", k))
+    return out
+
+
 def present(clone, la, lb) -> list:
     """Writes of either side missing from the merged store."""
     missing = []
@@ -189,14 +235,18 @@ def trial(n, rng, source):
         keys = rng.sample(sorted(json.loads(cairn(a, "memories", "--json").stdout)
                                  .keys() - {"schema_version"}), 2) + ["fresh-key"]
         la, lb = [], []
+        base = snapshot(a)
         random_writes(rng, a, "alice", list(targets), parents, keys, la)
+        fa = snapshot(a)
         commit(a, "a")
         run(a, "git", "push", "-q", "origin", "main")
         random_writes(rng, b, "bob", list(targets), parents, keys, lb)
+        fb = snapshot(b)
         commit(b, "b")
         rebase = rng.random() < 0.5
         p = run(b, "git", "pull", "-q", "--rebase" if rebase else "--no-rebase", "origin", "main", ok=False)
-        want_conflict = expected_conflict(la, lb)
+        expected = snapshot_conflict(base, fa, fb)
+        want_conflict = bool(expected)
         if p.returncode == 0:
             return ("git merged cleanly (no store conflict)", want_conflict)
         db_before = (b / ".cairn" / "cairn.db").read_bytes()
@@ -204,11 +254,11 @@ def trial(n, rng, source):
         if m.returncode == 2:
             same = (b / ".cairn" / "cairn.db").read_bytes() == db_before
             verdict = "refused" + ("" if same else " BUT THE STORE CHANGED")
-            return (verdict if want_conflict else f"REFUSED UNEXPECTEDLY: {m.stderr.strip()[:300]}", want_conflict)
+            return (verdict if want_conflict else "REFUSED UNEXPECTEDLY: " + " | ".join(m.stderr.strip().splitlines())[:600], want_conflict)
         if m.returncode != 0:
-            return (f"ERROR {m.returncode}: {m.stderr.strip()[:300]}", want_conflict)
+            return (f"ERROR {m.returncode}: " + " | ".join(m.stderr.strip().splitlines())[:600], want_conflict)
         if want_conflict:
-            return (f"MERGED A CONFLICT: a={la} b={lb}", want_conflict)
+            return (f"MERGED A CONFLICT: expected {expected}; a={la} b={lb}", want_conflict)
         miss = present(b, la, lb)
         if miss:
             return (f"LOST WRITES: {miss}", want_conflict)
