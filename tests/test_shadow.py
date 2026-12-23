@@ -329,6 +329,23 @@ class DisagreementTest(ShadowCase):
             "blocked_by of t-p: bd ['t-go'], cairn ['t-x']",
         ])
 
+    def test_a_wisp_that_bd_list_hides_is_not_a_difference(self):
+        # bd's `list` and `ready` leave ephemeral issues out; `export --all` has them
+        write_jsonl(self.stub_dir / "answers" / "export.jsonl", ROWS + [
+            issue("t-wisp-a", ephemeral=True),
+            issue("t-wisp-b", ephemeral=True, status="in_progress"),
+            issue("t-wisp-c", ephemeral=True, status="closed")])
+        result = self.run_shadow()
+        self.assertEqual(result.differences, [])
+        self.assertTrue(result.clean)
+        self.assertEqual(result.report.counts["issues"], 8)     # stored, not dropped
+
+    def test_a_wisp_that_bd_does_list_is_still_a_difference(self):
+        write_jsonl(self.stub_dir / "answers" / "export.jsonl",
+                    ROWS + [issue("t-wisp-a", ephemeral=True)])
+        self.answer("all", self.answers["all"] + [bd_object("t-wisp-a", ephemeral=True)])
+        self.assertEqual(self.differences(), ["issues: only in bd: ['t-wisp-a']"])
+
     def test_any_field_of_any_issue(self):
         listed = {o["id"]: o for o in self.answers["all"]}
         del listed["t-done"]

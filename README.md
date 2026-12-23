@@ -413,6 +413,10 @@ Measured on a throwaway bd 1.1.2 store and pinned by `tests/test_semantics.py`:
   cycle through `blocks` and `parent-child` edges together, or through
   `parent-child` edges alone, and `check` reports either as an error. `related`
   and `discovered-from` still never count.
+- **ephemeral** issues ("wisps", `bd create --ephemeral`): `export --all`, `show`
+  and `blocked` include them; `list` (with any filter, `--all` included) and
+  `ready` do not. An open wisp still blocks, and a child created under one is an
+  ordinary issue. cairn stores them and hides them in the same two verbs.
 - `dependency_count` / `dependent_count` count `blocks` edges only in `list`,
   `ready` and `export`, but edges of every type in `show` (so an epic's children
   are dependents there). cairn reproduces both.

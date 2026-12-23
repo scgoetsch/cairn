@@ -283,6 +283,11 @@ class Snapshot:
                 self.parents_of.setdefault(dep["issue_id"], []).append(dep["depends_on_id"])
                 self.children_of.setdefault(dep["depends_on_id"], []).append(dep["issue_id"])
         self._blocked: Optional[Dict[str, List[str]]] = None
+        # bd's "wisps": exported by `export --all` and shown by `show` and
+        # `blocked`, but left out of `list` and `ready`.
+        self.ephemeral: Set[str] = {
+            issue_id for issue_id, row in self.issues.items()
+            if row["extra"] and json.loads(row["extra"]).get("ephemeral") is True}
 
     # -- blocking ---------------------------------------------------------
 
@@ -345,7 +350,7 @@ class Snapshot:
         scope = self.descendants(parent) if parent else None
         out = []
         for issue_id, row in self.issues.items():
-            if row["status"] != "open" or issue_id in blocked:
+            if row["status"] != "open" or issue_id in blocked or issue_id in self.ephemeral:
                 continue
             if scope is not None and issue_id not in scope:
                 continue
@@ -373,6 +378,8 @@ class Snapshot:
         out = []
         children = set(self.children_of.get(parent, [])) if parent else None
         for issue_id, row in self.issues.items():
+            if issue_id in self.ephemeral:
+                continue
             if statuses:
                 if row["status"] not in statuses:
                     continue

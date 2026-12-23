@@ -289,7 +289,8 @@ def diff(store_dir: Path, workspace: Path, bd: str = "bd", now: Optional[str] = 
         # Every field of every issue, not only its status.
         bd_all = {i["id"]: i for i in _issues(
             bd_json(["list", "--all", "--limit", "0"], workspace, bd, deadline), "list --all")}
-        differences += _set_diff("issues", set(bd_all), set(snap.issues))
+        differences += _set_diff("issues", set(bd_all),
+                                 set(snap.select(include_closed=True)))
         common = sorted(set(bd_all) & set(snap.issues))
         per_issue = []
         for issue_id in common:
