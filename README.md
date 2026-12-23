@@ -65,7 +65,7 @@ cairn close ID... [--reason R] [--force] [--suggest-next]  |  cairn reopen ID...
 cairn note ID TEXT  |  cairn comment ID TEXT  |  cairn comments [add] ID [TEXT]
 cairn dep add A B [--type blocks|parent-child|related|discovered-from]  |  cairn dep rm A B
 cairn defer ID --until WHEN  |  cairn undefer ID  |  cairn delete ID --force
-cairn remember --key KEY BODY  |  cairn forget KEY
+cairn remember --key KEY BODY  |  cairn forget KEY  |  cairn verify KEY [--note TEXT]
 cairn ready --claim [ready's filters]                 # claim the first issue ready lists
 ```
 
@@ -591,6 +591,38 @@ under its key. An unknown issue or key exits 1; one that exists with no events (
 from bd without history) prints `No events for ID` and exits 0. A read verb: it answers on a shadow
 and on a store that is behind or diverged, after the warning.
 
+## What the memory is for
+
+A memory is worth what it changes in the work that follows. A change to cairn's memory side should
+serve one of these, and say how it was measured:
+
+1. **Deliver it at the moment of use.** Lookup depends on somebody thinking to look. In a small
+   trial (2026-12-22, one made-up task, the same memory in every store) agents told to look things up
+   used the lesson in 0 of 10 runs with one model and 4 of 4 with another; handed it as the command
+   ran, in 10 of 10. Hence cues, below.
+2. **Move a repeated lesson up the ladder:** a memory; then a memory with a cue; then a check or a
+   guard that makes the mistake fail. A lesson still being relearned after it was written down is
+   on too low a rung, and more prose will not help.
+3. **Keep it true.** Agents repeat what they are shown, mistakes included. Hence `supersedes::`,
+   `check --stale`, `verify`, and the warning from `recall`.
+4. **Show little.** Context costs attention and money whether or not it helps. A cue fires once per
+   session, and one that matches nearly everything is refused.
+5. **Say why things are connected.** A typed link can be followed for a reason, and search uses
+   the links to reach what the words miss.
+6. **Keep what measures better,** and record what was tried and left out.
+
+## Cues: memories that say when they apply
+
+Search needs somebody to think of searching. A memory can instead name its moment in its body:
+
+    when-running::`pandoc *.docx`      a command that starts like this; more arguments may follow
+    when-editing::`*.pml`              a file whose path or name matches
+
+`cairn cue --running COMMAND` and `cairn cue --editing PATH` print the memories whose moment it is
+(nothing, exit 0, when there is none), for a session hook to put in front of an agent. Quoted text
+and here-documents are not commands, so writing about a command does not set it off. `check` warns
+of a cue it does not know or that matches nearly everything. (Since 0.11.0.)
+
 ## Search, and memories gone stale
 
 `cairn search WORDS...` ranks issues (title, then description, design and
@@ -607,12 +639,22 @@ newest-first, and 75% of the named memories against 19% for the hot tier and
 and worse on issues, so there is none. A Python whose SQLite lacks FTS5 is
 refused with exit 2.
 
+Since 0.11.0 a memory linked with one of the five best memories is ranked in too, below the best
+match, and marked
+`(linked with KEY)` when it holds none of the words (`via` in the JSON, with a null `score`).
+On a store of 182 memories that took the share of wanted memories in the top 10 from 68% to 76%
+(60 issues, only memories and links older than the issue) and from 40% to 46% (53 searches agents
+had typed, scored by what they opened next); scrambled links gave 42% on the second.
+
 `cairn check --stale` also lists memories whose anchors changed after they were
 last written: an issue the body names that was closed later, or a repo-relative
 path it names that git deleted later (`git log --all --diff-filter=D`; a path
 never in this repo is not reported). A change within two hours of the write is
 taken as the same piece of work. The findings are prompts for review, not
-errors, and leave the exit code alone; `check` without the flag is unchanged,
+errors, and leave the exit code alone. `cairn recall` prints the issue findings of its memory on
+stderr, and `cairn verify KEY [--note TEXT]` records that a memory was checked and still holds,
+which settles them until something it names changes again (since 0.11.0; a `memory_verified` event,
+so it travels with the exports). `check` without the flag is unchanged,
 since the pre-commit hook runs it. On the workspace store it reported 5
 memories naming closed issues: 3 described as pending work that had since been
 done, 1 arguably stale, 1 a provenance reference that stays true.

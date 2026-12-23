@@ -965,7 +965,8 @@ class ReviewFindingsTest(WritableCase):
     def test_json_on_every_write(self):
         a, b = self.new("a"), self.new("b")
         for argv in (["dep", "add", a, b], ["dep", "rm", a, b],
-                     ["remember", "--key", "mem-one", "v"], ["forget", "mem-one"],
+                     ["remember", "--key", "mem-one", "v"],
+                     ["verify", "mem-one"], ["forget", "mem-one"],
                      ["delete", b, "--force"]):
             code, out, err = self.cli("--json", *argv, "--actor", "x")
             self.assertEqual(code, 0, f"{argv}: {err}")

@@ -15,6 +15,8 @@ R@10 and MRR for each, and for several column weightings.
 
 Written for workspace-d3ct (2026-11-09). The ground truth was written by the same people
 who wrote the text, which favours lexical matching; read the numbers as relative.
+Memories written after the issue that names them are counted here, which lowers every line:
+the figures in cairn/search.py leave them out.
 """
 
 from __future__ import annotations
@@ -99,9 +101,10 @@ def main(checkout: Path) -> None:
                         score[m["key"]] = score.get(m["key"], 0) + 1
             sub.append((sorted(score, key=lambda k: -score[k]), g))
         print(f"  {'substring, every word':28} {metrics(sub)}")
-        res = [([r["id"] for r in searchmod.search(conn, q, kinds=("memory",), limit=0)], g)
-               for q, g in mcases]
-        print(f"  {'cairn search --memories':28} {metrics(res)}")
+        for label, linked in (("search, words only", False), ("cairn search --memories", True)):
+            res = [([r["id"] for r in searchmod.search(conn, q, kinds=("memory",), limit=0,
+                                                       linked=linked)], g) for q, g in mcases]
+            print(f"  {label:28} {metrics(res)}")
         conn.close()
 
 

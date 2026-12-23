@@ -11,6 +11,9 @@ anchors are checked, both mechanical:
          and git deleted it more than GRACE after the memory last changed (a path that never
          was in this repo, such as one in another project, is not reported).
 
+`cairn verify KEY` records that a memory was checked and still holds: its time counts like a
+change of the body. `cairn recall` gives the issue findings of the memory it prints.
+
 These are prompts for review, not errors: a lesson that names the issue it came
 from stays true after the issue closes. The exit code of `check` is unchanged.
 Measured on the workspace store (workspace-d3ct, 55 memories): 5 issue findings,
@@ -66,17 +69,26 @@ def _deleted_paths(checkout: Path) -> Optional[Dict[str, datetime]]:
     return deleted
 
 
-def stale_memories(conn: sqlite3.Connection, checkout: Path) -> Dict[str, object]:
+def stale_memories(conn: sqlite3.Connection, checkout: Optional[Path],
+                   key: Optional[str] = None) -> Dict[str, object]:
+    """Findings for every memory, or for `key` alone; without a checkout paths are not checked."""
     issues = {r["id"]: (r["status"], r["closed_at"])
               for r in conn.execute("SELECT id, status, closed_at FROM issues")}
     prefixes = sorted({i.rsplit("-", 1)[0] for i in issues if "-" in i}, key=len, reverse=True)
     id_re = (re.compile(r"(?<![\w-])(?:" + "|".join(map(re.escape, prefixes))
                         + r")-[a-z0-9]+(?:\.[0-9]+)*(?![\w-])") if prefixes else re.compile(r"(?!)"))
-    deleted = _deleted_paths(checkout)
+    deleted = _deleted_paths(checkout) if checkout is not None else None
+    verified = {r[0]: r[1] for r in conn.execute(
+        "SELECT memory_key, MAX(created_at) FROM events WHERE kind = 'memory_verified' "
+        "GROUP BY memory_key")}
     findings: List[Dict[str, str]] = []
     unchecked = 0
-    for m in conn.execute("SELECT key, value, created_at, updated_at FROM memories ORDER BY key"):
-        written = timeutil.parse(m["updated_at"] or m["created_at"])
+    for m in conn.execute("SELECT key, value, created_at, updated_at FROM memories "
+                          "WHERE ? IS NULL OR key = ? ORDER BY key", (key, key)):
+        stamp, how = m["updated_at"] or m["created_at"], "last changed"
+        written, checked = timeutil.parse(stamp), timeutil.parse(verified.get(m["key"]))
+        if checked is not None and (written is None or checked > written):
+            stamp, how, written = verified[m["key"]], "was last verified", checked
         if written is None:
             unchecked += 1                 # no time to compare against (imported without events)
             continue
@@ -85,20 +97,18 @@ def stale_memories(conn: sqlite3.Connection, checkout: Path) -> Dict[str, object
             closed = timeutil.parse(closed_at)
             if status == "closed" and closed is not None and closed > written + GRACE:
                 findings.append({"key": m["key"], "anchor": "issue", "target": iid,
-                                 "changed": closed_at, "written": m["updated_at"] or m["created_at"],
+                                 "changed": closed_at, "written": stamp,
                                  "message": f"memory {m['key']} names {iid}, closed "
-                                            f"{closed_at[:10]}, after the memory last changed "
-                                            f"({(m['updated_at'] or m['created_at'])[:10]})"})
-        if deleted is None:
+                                            f"{closed_at[:10]}, after the memory {how} ({stamp[:10]})"})
+        if deleted is None or checkout is None:
             continue
         for path in sorted({p.group(1) for p in PATH_RE.finditer(m["value"])}):
             gone = deleted.get(path)
             if gone is not None and gone > written + GRACE and not (checkout / path).exists():
-                stamp = gone.strftime("%Y-%m-%d")
                 findings.append({"key": m["key"], "anchor": "path", "target": path,
                                  "changed": gone.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                                 "written": m["updated_at"] or m["created_at"],
-                                 "message": f"memory {m['key']} names {path}, deleted {stamp}, "
-                                            f"after the memory last changed "
-                                            f"({(m['updated_at'] or m['created_at'])[:10]})"})
+                                 "written": stamp,
+                                 "message": f"memory {m['key']} names {path}, deleted "
+                                            f"{gone.strftime('%Y-%m-%d')}, after the memory {how} "
+                                            f"({stamp[:10]})"})
     return {"stale": findings, "unchecked": unchecked, "paths_checked": deleted is not None}

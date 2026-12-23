@@ -26,7 +26,7 @@ import sqlite3
 import uuid
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from . import links, timeutil
+from . import cues, links, timeutil
 
 BLOCKING_TYPE = "blocks"
 PARENT_TYPE = "parent-child"
@@ -622,6 +622,10 @@ def check(conn: sqlite3.Connection) -> Dict[str, List[str]]:
 
     bodies = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM memories")}
     warnings.extend(links.unknown_type_message(*found) for found in links.parse_edges(bodies)[1])
+    for key in sorted(bodies):
+        for kind, pattern in cues.cues_in(bodies[key]):
+            if cues.problem(kind, pattern):
+                warnings.append(f"memory {key}: {cues.problem(kind, pattern)}")
 
     edges = list(conn.execute("SELECT source_key, target, relation, target_kind "
                               "FROM memory_edges ORDER BY source_key, target"))

@@ -814,6 +814,16 @@ class Writer:
             self._rederive_edges()
         return old is None, related, (near if not force else None)
 
+    def verify(self, key: str, note: Optional[str] = None) -> None:
+        """Record that a memory was checked and still holds. An event and nothing else: the body
+        and updated_at are as they were, and the event travels in events.jsonl."""
+        with self.transaction() as now:
+            row = self.conn.execute("SELECT body_hash FROM memories WHERE key = ?", (key,)).fetchone()
+            if row is None:
+                raise WriteConflict(f'no memory with key "{key}"')
+            self._event(now, "memory_verified", {"hash": row["body_hash"], "note": note},
+                        memory_key=key)
+
     def forget(self, key: str) -> str:
         with self.transaction() as now:
             old = self.conn.execute("SELECT * FROM memories WHERE key = ?", (key,)).fetchone()

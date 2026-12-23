@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from . import PROG, __version__, doltseed, links, memgraph, prime, shadow, sync as syncmod, timeutil
+from . import PROG, __version__, cues, doltseed, links, memgraph, prime, shadow, sync as syncmod, timeutil
 from . import search as searchmod, stale as stalemod
 from .importer import ENV_PREFIXES, SourceError, build_store, build_writable, read_jsonl
 from .queries import (LINKED_OMITS, Snapshot, check, events_lines, export_lines,
@@ -513,6 +513,9 @@ def cmd_recall(args, start: Path) -> int:
         print(f'No memory with key "{args.key}"')
         return 1
     print(row["value"])
+    for finding in stalemod.stale_memories(conn, None, args.key)["stale"]:
+        print(f"⌛ {finding['message']}: check that it still holds, then rewrite it or run "
+              f"cairn verify {args.key}", file=sys.stderr)
     return 0
 
 
@@ -697,10 +700,23 @@ def cmd_search(args, start: Path) -> int:
         if r["kind"] == "issue":
             print(f"  {r['id']}  [{r['status']}]  {r['title']}")
         else:
-            print(f"  memory {r['id']}")
+            print(f"  memory {r['id']}" + (f"  (linked with {r['via']})" if r["via"] else ""))
         print(f"      {r['snippet']}")
     if not rows:
         print("  (no matches)")
+    return 0
+
+
+def cmd_cue(args, start: Path) -> int:
+    conn = connect(start)
+    bodies = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM memories")}
+    found = cues.matching(bodies, running=args.running or "", editing=args.editing or "")
+    kind = "running" if args.running is not None else "editing"
+    if args.json:
+        emit_json([{"key": k, "cue": c, "value": bodies[k]} for k, c in found.items()])
+        return 0
+    for key, cue in found.items():
+        print(f"memory {key} (when-{kind}::`{cue}`)\n    {' '.join(bodies[key].split())[:300]}")
     return 0
 
 
@@ -1332,6 +1348,15 @@ def cmd_remember(args, start: Path) -> int:
     return 0
 
 
+def cmd_verify(args, start: Path) -> int:
+    open_writer(args, start).verify(args.key, args.note)
+    if args.json:
+        emit_object({"action": "verified", "key": args.key})
+    elif not args.quiet:
+        print(f"Verified [{args.key}]")
+    return 0
+
+
 def cmd_forget(args, start: Path) -> int:
     writer = open_writer(args, start)
     old = writer.forget(args.key)
@@ -1480,8 +1505,15 @@ def build_parser() -> argparse.ArgumentParser:
                         "after the memory last changed (does not change the exit code)")
     p.set_defaults(func=cmd_check)
 
+    p = sub.add_parser("cue", help="the memories that say they apply to this command or file "
+                                   "(when-running::`...`, when-editing::`...` in the body)")
+    what = p.add_mutually_exclusive_group(required=True)
+    what.add_argument("--running", metavar="COMMAND", help="a shell command about to run")
+    what.add_argument("--editing", metavar="PATH", help="a file about to be changed")
+    p.set_defaults(func=cmd_cue)
+
     p = sub.add_parser("search", help="ranked full-text search over issues and memories "
-                                      "(BM25; any word may match)")
+                                      "(BM25; any word may match) and the memories linked with the best ones")
     p.add_argument("query", nargs="+")
     which = p.add_mutually_exclusive_group()
     which.add_argument("--issues", action="store_true", help="issues only")
@@ -1693,6 +1725,11 @@ def build_parser() -> argparse.ArgumentParser:
                    help="say equal / ahead / behind / diverged; exit 1 behind, 2 diverged")
     p.add_argument("-q", "--quiet", action="store_true", help="print nothing on success")
     p.set_defaults(func=cmd_sync)
+
+    p = writer_parser("verify", "record that a memory was checked and still holds")
+    p.add_argument("key")
+    p.add_argument("--note", help="what was checked")
+    p.set_defaults(func=cmd_verify)
 
     p = writer_parser("forget", "delete a memory")
     p.add_argument("key")
