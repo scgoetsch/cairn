@@ -19,13 +19,14 @@ store (2026-09-30) rather than assumed:
 
 from __future__ import annotations
 
+import difflib
 import functools
 import json
 import sqlite3
 import uuid
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from . import timeutil
+from . import links, timeutil
 
 BLOCKING_TYPE = "blocks"
 PARENT_TYPE = "parent-child"
@@ -619,11 +620,25 @@ def check(conn: sqlite3.Connection) -> Dict[str, List[str]]:
         warnings.append("memory key 'schema_version' collides with the key bd's JSON "
                         "output reserves; `memories --json` cannot show that memory")
 
-    for edge in conn.execute("SELECT source_key, target, relation, target_kind "
-                             "FROM memory_edges ORDER BY source_key, target"):
+    bodies = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM memories")}
+    warnings.extend(links.unknown_type_message(*found) for found in links.parse_edges(bodies)[1])
+
+    edges = list(conn.execute("SELECT source_key, target, relation, target_kind "
+                              "FROM memory_edges ORDER BY source_key, target"))
+    superseded = {e["target"] for e in edges if e["relation"] == "supersedes"}
+    contradictions = set()
+    for edge in edges:
         source, target = edge["source_key"], edge["target"]
         if edge["target_kind"] == "issue":
-            if target not in issue_ids:
+            if target in issue_ids:
+                continue
+            # An issue that is gone is a note; a slip in a memory key that looks like an issue id
+            # is a broken link.
+            meant = difflib.get_close_matches(target, keys, n=1, cutoff=0.85)
+            if meant:
+                warnings.append(f"memory {source} links to {target}, which is neither an issue nor "
+                                f"a memory here; did you mean {meant[0]}?")
+            else:
                 notes.append(f"memory {source} refers to issue {target}, which is not in this store")
             continue
         if target == source:
@@ -637,6 +652,10 @@ def check(conn: sqlite3.Connection) -> Dict[str, List[str]]:
             errors.append(f"dangling link: memory {source} -{edge['relation']}-> {target}{why}")
         elif edge["relation"] == "supersedes":
             warnings.append(f"unswept supersedes: {source} supersedes {target}, which is still stored")
+        elif edge["relation"] == "contradicts" and not superseded & {source, target}:
+            contradictions.add(tuple(sorted((source, target))))
+    warnings.extend(f"unresolved contradiction: {one} <-> {other} (one should supersede the other)"
+                    for one, other in sorted(contradictions))
     return {"errors": errors, "warnings": warnings, "notes": notes}
 
 

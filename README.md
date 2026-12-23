@@ -536,18 +536,21 @@ and `supersedes::`, `depends-on::`, `contradicts::`, `justified-by::`,
 for writing about the notation and is not a link.
 
 A target is an issue reference when it is an issue id in the store; otherwise a
-memory when it is a memory key; otherwise an issue reference when it has the
+memory when it is a memory key, or was one that has been deleted; otherwise an issue reference when it has the
 shape of an issue id under the store's prefix or one listed under
 `issue_prefixes` in `.cairn/config.json` (or in `CAIRN_ISSUE_PREFIXES`). `cairn check` reports dangling and self links as errors
 (a `supersedes::` link to a deleted key is what replacing a memory leaves, so it is a note, since 0.8.3),
-explains a link to a deleted key, and flags an issue with more than one parent.
+explains a link to a deleted key, and flags an issue with more than one parent. Since 0.10.1 it
+warns of a relation it does not know (`supercedes::`, stored as related; `remember` says so too),
+of a `contradicts::` link until one side is superseded, and of a link shaped like an issue id that
+is a slip away from a memory key.
 
 Under cairn these replace bd-memgraph: `remember` does its `evolve` (see the
 deliberate differences below), `cairn check` its hard link check, and the
 `created_at` / `updated_at` columns and `memory_tombstones` its ledger. Since
 0.7.0 `cairn memories --rank` is its `rank`: PageRank over the memory-to-memory
 links (damping 0.85), times recency (0.5 ** (age / half-life), age from the
-newest YYYY-MM-DD in the key or body or from `updated_at`, whichever is later;
+newest YYYY-MM-DD in the key or body that is not in the future, or from `updated_at`, whichever is later;
 an undated memory counts 0.3), times 0.1 for a key some memory `supersedes`;
 same defaults (half-life 90 days, recency weight 0.5). It differs from
 bd-memgraph in what dates a memory: `updated_at` (the last change of the body,

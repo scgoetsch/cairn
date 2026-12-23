@@ -33,6 +33,11 @@ def tokens(text: str) -> Set[str]:
     return set(TOKEN_RE.findall(text.lower())) - STOP
 
 
+def is_short(text: str) -> bool:
+    """Too few distinct words for a score against it to refuse a write."""
+    return len(tokens(text)) < MIN_WORDS_TO_REFUSE
+
+
 def score(draft: str, memories: Mapping[str, str], *, exclude: Iterable[str] = ()
           ) -> List[Tuple[float, str]]:
     """(score, key) for every stored memory but `exclude`, best first."""

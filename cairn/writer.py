@@ -744,8 +744,10 @@ class Writer:
         per key: a new key can change how another body's link resolves."""
         bodies = {r["key"]: r["value"] for r in self.conn.execute("SELECT key, value FROM memories")}
         issue_ids = [r[0] for r in self.conn.execute("SELECT id FROM issues")]
+        deleted = {r[0] for r in self.conn.execute("SELECT key FROM memory_tombstones")}
+        # Unknown link types are reported by `remember` and by `check`.
         edges, _unknown = links.parse_edges(bodies, issue_ids=issue_ids,
-                                            prefixes=self.issue_prefixes)
+                                            prefixes=self.issue_prefixes, deleted_keys=deleted)
         self.conn.execute("DELETE FROM memory_edges")
         self.conn.executemany(
             "INSERT INTO memory_edges(source_key, target, relation, target_kind) "
@@ -754,12 +756,12 @@ class Writer:
     def remember(self, key: str, value: str, *, force: bool = False
                  ) -> Tuple[bool, List[str], Optional[str]]:
         """Set a memory: (True when the key is new, keys worth linking to, the key
-        a short body nearly duplicates).
+        this one nearly duplicates where either body is too short to refuse on).
 
         Admission control first (admission.py): a body of at least
-        MIN_WORDS_TO_REFUSE words that is a near-duplicate of ANOTHER key is
-        refused unless `force`, since the right write is an update of that key; a
-        shorter one is stored and that key returned as advice. A key the body
+        MIN_WORDS_TO_REFUSE words that is a near-duplicate of ANOTHER key with as
+        many is refused unless `force`, since the right write is an update of that
+        key; where either is shorter it is stored and that key returned as advice. A key the body
         supersedes is not a candidate: that is the documented way to replace one.
         A related body that links to no memory comes back with the keys worth
         linking to. Rewriting the same key replaces silently, as bd does; the
@@ -778,12 +780,16 @@ class Writer:
             written = links.EDGE_RE.findall(value)
             superseded = {t for rel, t in written if rel == "supersedes"}
             scored = admission.score(value, bodies, exclude={key} | superseded)
-            near = scored[0][1] if scored and scored[0][0] >= admission.NEAR_DUPLICATE else None
-            short = len(admission.tokens(value)) < admission.MIN_WORDS_TO_REFUSE
-            if near is not None and not force and not short:
-                other = near
+            alike = [(s, k) for s, k in scored if s >= admission.NEAR_DUPLICATE]
+            near = alike[0][1] if alike else None
+            # Both sides need the words: against a stored memory of a few words the floor
+            # decides the score just as it does for a short draft.
+            sure = ([] if admission.is_short(value) else
+                    [(s, k) for s, k in alike if not admission.is_short(bodies[k])])
+            if sure and not force:
+                overlap, other = sure[0]
                 raise WriteConflict(
-                    f"near-duplicate of memory '{other}' (overlap {scored[0][0]:.2f}): update "
+                    f"near-duplicate of memory '{other}' (overlap {overlap:.2f}): update "
                     f"it in place (cairn recall {other}, then cairn remember --key {other} "
                     f"\"<merged>\"), or write supersedes::[[{other}]] to replace it; "
                     "--force stores it under this key anyway")
@@ -806,7 +812,7 @@ class Writer:
                          "new_hash": body_hash(value),
                          "old_value": old["value"] if changed else None}, memory_key=key)
             self._rederive_edges()
-        return old is None, related, (near if short and not force else None)
+        return old is None, related, (near if not force else None)
 
     def forget(self, key: str) -> str:
         with self.transaction() as now:

@@ -23,7 +23,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from . import PROG, __version__, doltseed, memgraph, prime, shadow, sync as syncmod, timeutil
+from . import PROG, __version__, doltseed, links, memgraph, prime, shadow, sync as syncmod, timeutil
 from . import search as searchmod, stale as stalemod
 from .importer import ENV_PREFIXES, SourceError, build_store, build_writable, read_jsonl
 from .queries import (LINKED_OMITS, Snapshot, check, events_lines, export_lines,
@@ -1316,9 +1316,14 @@ def cmd_remember(args, start: Path) -> int:
     elif not args.quiet:
         print(f"{'Remembered' if new else 'Updated'} [{args.key}]: {args.value[:PREVIEW]}")
     if near and not args.quiet:
-        print(f"note: nearly duplicates memory '{near}' (stored: a short body is not refused); "
+        print(f"note: nearly duplicates memory '{near}' (stored: with this few words the "
+              "overlap is no proof); "
               f"if it adds to that memory, merge it in (cairn recall {near}, then cairn remember "
               f"--key {near} \"<merged>\") and forget this key", file=sys.stderr)
+    if not args.quiet:
+        for found in links.parse_edges({args.key: args.value})[1]:
+            print(f"⚠ {links.unknown_type_message(*found)}; the types are "
+                  f"{', '.join(links.EDGE_TYPES)}", file=sys.stderr)
     if related and not args.quiet:
         links_hint = " ".join(f"[[{k}]]" for k in related)
         print(f"note: related to {links_hint} but links to no memory; add the link that "

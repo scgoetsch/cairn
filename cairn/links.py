@@ -11,7 +11,7 @@ A target of one or two characters, or one of PROSE_TARGETS, is the documented
 escape for writing about the notation itself and is not a link.
 
 A target names an issue when it is an issue id in the store; otherwise a memory
-when it is a memory key; otherwise an issue reference when it has the shape of
+when it is, or was before it was deleted, a memory key; otherwise an issue reference when it has the shape of
 an issue id under one of the store's prefixes (so a link to an issue that was
 deleted is still recognised as an issue link); otherwise a memory.
 """
@@ -42,7 +42,8 @@ def issue_ref_re(prefixes: Iterable[str]) -> "re.Pattern[str]":
 
 
 def parse_edges(memories: Dict[str, str], *, issue_ids: Collection[str] = (),
-                prefixes: Iterable[str] = ()) -> Tuple[List[Edge], List[UnknownType]]:
+                prefixes: Iterable[str] = (), deleted_keys: Collection[str] = ()
+                ) -> Tuple[List[Edge], List[UnknownType]]:
     """Extract links from memory bodies.
 
     Returns (edges, unknown). An unknown typed link (`frobs::[[x]]`) is kept as a
@@ -65,7 +66,7 @@ def parse_edges(memories: Dict[str, str], *, issue_ids: Collection[str] = (),
                 relation = DEFAULT_RELATION
             if target in known_issues:
                 kind = "issue"
-            elif target in memories:
+            elif target in memories or target in deleted_keys:
                 kind = "memory"
             else:
                 kind = "issue" if looks_like_issue.match(target) else "memory"
@@ -74,3 +75,7 @@ def parse_edges(memories: Dict[str, str], *, issue_ids: Collection[str] = (),
                 seen.add(triple)
                 edges.append((source, relation, target, kind))
     return edges, unknown
+
+
+def unknown_type_message(source: str, written: str, target: str) -> str:
+    return f"memory {source}: unknown link type '{written}::' on [[{target}]] (stored as related)"

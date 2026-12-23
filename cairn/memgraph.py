@@ -29,13 +29,19 @@ UNDATED_RECENCY = 0.3
 SUPERSEDED_FACTOR = 0.1
 
 
-def latest_date(text: str) -> Optional[datetime.date]:
-    """The newest valid date written in the text; a month alone counts as its 15th."""
+def latest_date(text: str, today: datetime.date) -> Optional[datetime.date]:
+    """The newest valid date written in the text that has come by `today`: a deadline or an expiry
+    says nothing about when a memory was written. A month alone counts as its 15th, the present
+    month as today until then."""
     best = None
     for year, month, day in DATE_RE.findall(text):
         try:
             found = datetime.date(int(year), int(month), int(day) if day else 15)
         except ValueError:
+            continue
+        if not day and (found.year, found.month) == (today.year, today.month):
+            found = min(found, today)
+        if found > today:
             continue
         best = found if best is None or found > best else best
     return best
@@ -82,7 +88,8 @@ def rank(conn: sqlite3.Connection, today: datetime.date, *, half_life: float = 9
                   if e["relation"] == "supersedes" and e["target_kind"] == "memory"}
     out = []
     for key, row in store.items():
-        dates = [d for d in (latest_date(key + " " + row["value"]), stamp_date(row["updated_at"]))
+        dates = [d for d in (latest_date(key + " " + row["value"], today),
+                              stamp_date(row["updated_at"]))
                  if d is not None]
         when = max(dates) if dates else None
         age = max(0, (today - when).days) if when else None
@@ -97,28 +104,44 @@ def rank(conn: sqlite3.Connection, today: datetime.date, *, half_life: float = 9
 
 
 def related(conn: sqlite3.Connection, key: str, depth: int = 1) -> List[Dict[str, Any]]:
-    """The links out of and into `key`, walked `depth` hops (each memory visited once per
-    direction), in walk order. Each item: direction (out/in), level (1 = a direct link),
+    """The links out of and into `key`, walked `depth` hops, in walk order. Each memory
+    is walked on from once per direction, at its shortest distance from `key`, so every memory
+    within `depth` hops is listed. Each item: direction (out/in), level (1 = a direct link),
     relation, key (the other end), kind (memory/issue), via (the memory this hop starts at),
     exists (the other end is a live memory or an issue reference)."""
     store, edges = _graph(conn)
     items: List[Dict[str, Any]] = []
 
-    def walk(start: str, direction: str, level: int, seen: Set[str]) -> None:
+    def hops(start: str, direction: str) -> List[Tuple[str, str, str]]:
         if direction == "out":
-            hops = [(e["relation"], e["target"], e["target_kind"]) for e in edges
+            return [(e["relation"], e["target"], e["target_kind"]) for e in edges
                     if e["source_key"] == start]
-        else:
-            hops = [(e["relation"], e["source_key"], "memory") for e in edges
-                    if e["target"] == start and e["target_kind"] == "memory"]
-        for relation, other, kind in hops:
+        return [(e["relation"], e["source_key"], "memory") for e in edges
+                if e["target"] == start and e["target_kind"] == "memory"]
+
+    def distances(direction: str) -> Dict[str, int]:
+        found, frontier = {key: 0}, [key]
+        for level in range(1, depth):
+            reached = []
+            for start in frontier:
+                for _, other, kind in hops(start, direction):
+                    if kind == "memory" and other in store and other not in found:
+                        found[other] = level
+                        reached.append(other)
+            frontier = reached
+        return found
+
+    def walk(start: str, direction: str, level: int, distance: Dict[str, int],
+             seen: Set[str]) -> None:
+        for relation, other, kind in hops(start, direction):
             items.append({"direction": direction, "level": level, "relation": relation,
                           "key": other, "kind": kind, "via": start,
                           "exists": kind == "issue" or other in store})
-            if level < depth and kind == "memory" and other in store and other not in seen:
+            # `distance` holds only stored memories nearer than `depth`.
+            if kind == "memory" and distance.get(other) == level and other not in seen:
                 seen.add(other)
-                walk(other, direction, level + 1, seen)
+                walk(other, direction, level + 1, distance, seen)
 
-    walk(key, "out", 1, {key})
-    walk(key, "in", 1, {key})
+    for direction in ("out", "in"):
+        walk(key, direction, 1, distances(direction), {key})
     return items

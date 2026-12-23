@@ -378,15 +378,6 @@ def import_into(conn: sqlite3.Connection, export_path: Path, *,
         if key not in memories:
             report.warnings.append(f"hot list names a memory that does not exist: {key}")
 
-    edges, unknown = links.parse_edges(memories, issue_ids=issue_ids, prefixes=prefixes)
-    for source, relation, target, kind in edges:
-        conn.execute(
-            "INSERT INTO memory_edges(source_key, target, relation, target_kind) "
-            "VALUES (?, ?, ?, ?)", (source, target, relation, kind))
-    for source, written, target in unknown:
-        report.warnings.append(
-            f"memory {source}: unknown link type '{written}::' on [[{target}]] (stored as related)")
-
     events = 0
     if interactions_path is not None and interactions_path.is_file():
         for lineno, row in read_jsonl(interactions_path):
@@ -421,6 +412,15 @@ def import_into(conn: sqlite3.Connection, export_path: Path, *,
     for key, (created, updated) in stamps.items():
         conn.execute("UPDATE memories SET created_at = COALESCE(?, created_at), "
                      "updated_at = COALESCE(?, updated_at) WHERE key = ?", (created, updated, key))
+
+    # After the tombstones: a link to a deleted memory is a memory link, whatever its key looks like.
+    edges, unknown = links.parse_edges(memories, issue_ids=issue_ids, prefixes=prefixes,
+                                       deleted_keys={key for key, _, _ in stones})
+    for source, relation, target, kind in edges:
+        conn.execute(
+            "INSERT INTO memory_edges(source_key, target, relation, target_kind) "
+            "VALUES (?, ?, ?, ?)", (source, target, relation, kind))
+    report.warnings.extend(links.unknown_type_message(*found) for found in unknown)
 
     dep_order = detect_dep_order([r for _, r in issue_rows])
     if dep_order is None:
