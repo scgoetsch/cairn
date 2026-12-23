@@ -34,7 +34,9 @@ b=$(make --title "beta" -p 2)
 c=$(make --title "gamma" -p 3 --parent "$a")
 run update "$a" --description "first description"
 run update "$a" --notes "note one"
-run update "$a" --notes "note one
+# bd 1.4 refuses to replace notes without --force, a flag older versions do not have
+case $("$BD" update --help 2>/dev/null) in *--force*) force=--force ;; *) force= ;; esac
+run update "$a" $force --notes "note one
 note two"
 run update "$a" --priority 1
 run update "$a" --status in_progress

@@ -335,11 +335,14 @@ class Snapshot:
                     stack.append(child)
         return found
 
-    def ordered(self, ids: Iterable[str]) -> List[str]:
+    def ordered(self, ids: Iterable[str], *, oldest_first: bool = False) -> List[str]:
+        """Priority, then creation time at one-second resolution, then id. Newest first, but
+        `ready` lists the oldest first since bd 1.3 (1.1.2: newest there too)."""
+        sign = 1 if oldest_first else -1
+
         def key(issue_id: str):
             row = self.issues[issue_id]
-            # newest first, at one-second resolution, inside an ascending sort
-            return (row["priority"], -timeutil.epoch_seconds(row["created_at"]), issue_id)
+            return (row["priority"], sign * timeutil.epoch_seconds(row["created_at"]), issue_id)
         return sorted(ids, key=key)
 
     def ready(self, *, now: str, include_deferred: bool = False,
@@ -369,12 +372,15 @@ class Snapshot:
                        for p in self.parents_of.get(issue_id, []) if p in self.issues):
                     continue
             out.append(issue_id)
-        return self.ordered(out)
+        return self.ordered(out, oldest_first=True)
 
     def select(self, *, statuses: Optional[Sequence[str]] = None,
                include_closed: bool = False, parent: Optional[str] = None,
                issue_type: Optional[str] = None, priority: Optional[int] = None,
-               labels: Sequence[str] = ()) -> List[str]:
+               labels: Sequence[str] = (), assignee: Optional[str] = None,
+               no_assignee: bool = False,
+               spans: Sequence[Tuple[str, str, bool]] = ()) -> List[str]:
+        """`spans`: (column, stamp, after) triples; a row without that time never matches."""
         out = []
         children = set(self.children_of.get(parent, [])) if parent else None
         for issue_id, row in self.issues.items():
@@ -392,6 +398,15 @@ class Snapshot:
             if priority is not None and row["priority"] != priority:
                 continue
             if any(label not in self.labels.get(issue_id, []) for label in labels):
+                continue
+            if assignee is not None and row["assignee"] != assignee:
+                continue
+            if no_assignee and row["assignee"]:
+                continue
+            if any(not row[col] or (timeutil.epoch_seconds(row[col]) <= timeutil.epoch_seconds(at)
+                                    if after else
+                                    timeutil.epoch_seconds(row[col]) >= timeutil.epoch_seconds(at))
+                   for col, at, after in spans):
                 continue
             out.append(issue_id)
         return self.ordered(out)
@@ -421,6 +436,7 @@ class Snapshot:
 
         shape: "export" (adds _type and comments, no parent),
                "list"   (adds parent),
+               "write"  (the row and its labels alone, as bd's write verbs print it),
                "show"   (dependencies expanded to issue objects, as bd does; plus
                          `dependents` and `comments`, which bd's show omits).
         """
@@ -433,6 +449,10 @@ class Snapshot:
             obj.update(json.loads(row["extra"]))
         if self.labels.get(issue_id):
             obj["labels"] = list(self.labels[issue_id])
+
+        if shape == "write":
+            rank = {name: i for i, name in enumerate(ISSUE_KEY_ORDER)}
+            return dict(sorted(obj.items(), key=lambda kv: (rank.get(kv[0], len(rank)), kv[0])))
 
         deps = self.deps_of.get(issue_id, [])
         if shape == "show":

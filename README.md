@@ -199,7 +199,9 @@ version; `--bd-version` names it when there is no seed.
 |---|---|---|---|---|
 | 1.1.2 | proven on a 244-issue store | byte-identical | 2026-10-15 | every kind read; actors from bd's events table, else the commit message (2026-11-08) |
 | 1.3.1 | proven on the same data plus a deleted child | byte-identical | 2026-10-15 | every kind read; actors from commit messages only (2026-11-08) |
-| 1.3.4 | real-bd tests pass with the 1.3.1 rules | not measured | 2026-11-08 | every kind read; actors from commit messages only |
+| 1.3.4 | real-bd tests pass | not measured | 2026-12-22 | every kind read; actors from commit messages only |
+| 1.4.0 | real-bd tests pass | not measured | 2026-12-22 | every kind read; actors from commit messages only |
+| 1.4.2 | real-bd tests pass | not measured | 2026-12-22 | every kind read; actors from commit messages only |
 
 The history column is `dev/measure-bd-version.sh BD`: a small store grown through that bd
 (issues, a child, description, notes twice, priority, status, a label, a dependency, a comment, a
@@ -212,13 +214,8 @@ none, and the manifest says how many (`read.actors_from_commit_messages`) and wa
 table is not versioned. A commit whose message names no actor (1.3's `close`, `delete`) leaves its
 events without one: 5 of 22 events had an actor on 1.3.x, 19 of 22 on 1.1.2.
 
-After the migration cairn's verbs follow bd 1.1.2's rules. bd 1.3.1 tightened
-some of them: closing a parent with an open child, closing an issue assigned to
-someone else, and `--assignee` over another actor's live claim are refused
-without `--force` (cairn allows them), and `create --id` over an existing id
-fails (cairn refuses it too). On reads, 1.3.1's `show` adds a `revision` field
-and `ready` orders differently (not analysed). The real-bd tests encode these
-per version (`tests/bdversion.py`).
+After the migration cairn's verbs follow bd 1.4.2's rules (next section), whichever bd the
+store came from. The real-bd tests encode what differs per version (`tests/bdversion.py`).
 
 To check a bd version nobody has measured, run the real-bd tests with that bd
 first on PATH:
@@ -227,10 +224,43 @@ first on PATH:
 CAIRN_TEST_WITH_BD=1 python3 -m unittest tests.test_drill tests.test_bd_integration
 ```
 
-A failure there is a behaviour your bd has and 1.1.2 did not. It does not make
+A failure there is a behaviour your bd has and the versions above did not. It does not make
 the migration unsafe (the self-check guards that); it tells you where cairn will
 behave differently from the bd you are leaving. Record it in `tests/bdversion.py`
 and in the table above.
+
+bd 1.4 refuses to open a store an older bd wrote until `bd migrate schema` has run, and that is
+one-way. It is not needed to move to cairn: export with the bd that wrote the store.
+
+### Following bd 1.4
+
+Since 0.10.0 the verbs follow bd 1.4.2, measured 2026-12-22 on throwaway stores; up to 0.8 they
+followed 1.1.2. Pinned in `tests/test_writer.py` (`Bd14Test`). What changed for a script:
+
+- `update --assignee` over an issue in progress under another actor, and `close` of one, are
+  refused (exit 1) without `--force`. An issue merely assigned is not protected.
+- `close` of a parent with an open child is refused without `--force`.
+- `update --notes` over different existing notes is refused without `--force`; `--notes ""` is
+  refused, `--clear-notes` clears. `--notes` with `--append-notes` is refused.
+- A date without a zone (`--until`, `--defer`, `--updated-after`) is local time, a bare date local
+  midnight; it was UTC.
+- `ready` lists the oldest first within a priority; `list` and the rest stay newest first.
+- `--json` of the write verbs is the issue without its edges and counts; single objects carry
+  `schema_version`; `delete`, `remember`, `forget`, `comment` and `note` answer in bd's shape;
+  `show` of unknown ids prints an error object. `BD_JSON_ENVELOPE=1` wraps output in `data`.
+- New: `children`, `count`, `version`, `status`, `label`, `dep list`, `link`, `assign`,
+  `priority`, `tag`, `q`, `unclaim`; `update --set-metadata/--unset-metadata`; `list --assignee
+  --no-assignee --sort --reverse` and `--created/updated/closed-after/-before`.
+
+bd publishes its JSON output as a contract corpus with each release. `tests/test_contract.py`
+runs the one of 1.4.2 (`tests/contract/`, unchanged): all 17 commands match in both shapes, but
+for `revision` in `show`, which cairn does not keep. For another release, unpack its corpus and
+set `CAIRN_CONTRACT` to it. The corpus covers those 17 commands, not all of bd.
+
+Not in cairn: Dolt verbs (`dolt`, `vc`, `sql`: refused, naming what to use instead), claim leases
+(`heartbeat`, `reclaim`; an imported lease is dropped when its claim ends), `--if-revision` and
+the other compare-and-swap flags, bd's natural-language dates beyond `tomorrow`, molecules,
+gates, wisps, federation, and the rest of `list`'s filters. An unknown verb or flag exits 2.
 
 ### What git must carry, and worktrees
 
@@ -400,7 +430,8 @@ Measured on a throwaway bd 1.1.2 store and pinned by `tests/test_semantics.py`:
   future, and no *direct* parent with a future `defer_until` (a grandchild of a
   deferred issue is ready). The parent's status is not consulted: a closed
   parent that still carries a future `defer_until` hides its children.
-- **order**: priority ascending, `created_at` descending to the second, id ascending.
+- **order**: priority ascending, `created_at` descending to the second, id ascending. `ready`
+  has the oldest first instead since bd 1.3, and in cairn since 0.10.0.
 - `related` and `discovered-from` dependencies never block.
 - **cycles**: `dep add` refuses a `blocks` edge that would close a cycle of
   `blocks` edges, at any length, exit 1, `adding dependency would create a
@@ -456,8 +487,8 @@ Writes (each pinned in `tests/test_writer.py` or `tests/test_drill.py`):
 - Stored status `blocked` cannot be written; bd accepts it. Blocked-ness is
   computed from dependencies (an import still accepts the stored value).
 - A second parent is refused; bd accepts it.
-- `create --id` of an id that exists or ever existed is refused; bd silently
-  replaces the issue (description gone, priority reset, a closed issue open).
+- `create --id` of an id that exists or ever existed is refused, `--force` or not; bd before 1.3
+  silently replaces the issue, and later ones refuse only an id that exists now.
 - `update`, `close` and the other verbs need an id; bd acts on the issue it
   last touched when none is given.
 - `remember` needs `--key`; bd generates one.

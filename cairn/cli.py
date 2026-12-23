@@ -28,7 +28,7 @@ from . import search as searchmod, stale as stalemod
 from .importer import ENV_PREFIXES, SourceError, build_store, build_writable, read_jsonl
 from .queries import (LINKED_OMITS, Snapshot, check, events_lines, export_lines,
                       history_events, memories, recall, stats)
-from .store import (GITIGNORE, STORE_DIRNAME, StoreError, db_path, find_store_dir,
+from .store import (GITIGNORE, SCHEMA_VERSION, STORE_DIRNAME, StoreError, db_path, find_store_dir,
                     get_meta, init_store, load_config, migrate, open_db, open_writable)
 from .writer import WriteConflict, WriteRefused, Writer
 
@@ -36,8 +36,17 @@ GLYPH = {"open": "○", "in_progress": "◐", "blocked": "●", "closed": "✓",
 LEGEND = "Status: ○ open  ◐ in_progress  ● blocked  ✓ closed  ❄ deferred"
 RULE = "-" * 80
 # bd verbs cairn does not implement; refused, never mistaken for something else.
-UNSUPPORTED_VERBS = ("claim", "supersede", "duplicate", "edit")
+UNSUPPORTED_VERBS = {
+    "claim": "use `cairn update ID --claim`", "supersede": "", "duplicate": "", "edit": "",
+    # Failing loudly is the point: a script that thinks it pushed has not saved anything.
+    "dolt": "there is no Dolt here; refresh the exports in .cairn/, commit them, and `git push`",
+    "vc": "there is no Dolt here; history is `cairn history ID`, and git carries the exports",
+    "sql": "read .cairn/cairn.db with sqlite3 (read-only), or use the --json verbs"}
+SORT_FIELDS = {"priority": "priority", "created": "created_at", "updated": "updated_at",
+               "closed": "closed_at", "status": "status", "id": "id", "title": "title",
+               "type": "issue_type", "assignee": "assignee"}
 PREVIEW = 120
+JSON_SCHEMA_VERSION = 1       # of bd's JSON output, not of the store
 
 
 class Refused(Exception):
@@ -45,12 +54,24 @@ class Refused(Exception):
 
 
 def refuse_write(what: str) -> int:
-    print(f"{PROG}: '{what}' is not supported by cairn.", file=sys.stderr)
+    hint = UNSUPPORTED_VERBS.get(what)
+    print(f"{PROG}: '{what}' is not supported by cairn." + (f" {hint[0].upper()}{hint[1:]}."
+          if hint else ""), file=sys.stderr)
     return 2
 
 
 def emit_json(obj: Any) -> None:
+    """bd's two JSON shapes: flat, and (BD_JSON_ENVELOPE=1) `data` beside `schema_version`."""
+    if os.environ.get("BD_JSON_ENVELOPE") == "1":
+        if isinstance(obj, dict):
+            obj = {k: v for k, v in obj.items() if k != "schema_version"}
+        obj = {"data": obj, "schema_version": JSON_SCHEMA_VERSION}
     print(json.dumps(obj, indent=2, ensure_ascii=False))
+
+
+def emit_object(obj: Dict[str, Any]) -> None:
+    """One object: bd stamps these, and not its arrays, with the schema version."""
+    emit_json({**obj, "schema_version": JSON_SCHEMA_VERSION})
 
 
 def parse_priority(text: Optional[str]) -> Optional[int]:
@@ -162,7 +183,7 @@ def cmd_ready(args, start: Path) -> int:
             else:
                 print("No ready issue to claim.", file=sys.stderr)
             return 1
-        return report_issues(args, writer, [claimed], "Claimed")
+        return report_issues(args, writer, [claimed], "Claimed", shape="list")
     snap = Snapshot(connect(start))
     ids = snap.ready(now=timeutil.now_iso(), include_deferred=args.include_deferred,
                      priority=parse_priority(args.priority), issue_type=args.type,
@@ -191,9 +212,15 @@ def cmd_list(args, start: Path) -> int:
             raise Refused(f"unknown status '{status}' (expected one of {', '.join(GLYPH)})")
     ids = snap.select(statuses=statuses, include_closed=args.all, parent=args.parent,
                       issue_type=args.type, priority=parse_priority(args.priority),
-                      labels=args.label or [])
+                      labels=labels_arg(args.label), assignee=args.assignee,
+                      no_assignee=args.no_assignee, spans=spans_arg(args))
+    if args.sort:
+        ids = sort_ids(snap, ids, args.sort, reverse=args.reverse)
+    elif args.reverse:          # the priorities turned round, newest still first within each
+        ids.sort(key=lambda i: -snap.issues[i]["priority"])
     total = len(ids)
-    ids = limited(ids, args.limit, json_out=args.json)
+    limit = args.limit if args.limit is not None else 0 if args.all else 50
+    ids = limited(ids, limit, json_out=args.json)
     if args.json:
         emit_json([snap.issue_object(i) for i in ids])
         return 0
@@ -213,6 +240,92 @@ def cmd_list(args, start: Path) -> int:
         f"{counts.get(s, 0)} {s.replace('_', ' ')}" for s in ("open", "in_progress")) + ")")
     print()
     print(LEGEND)
+    return 0
+
+
+def spans_arg(args) -> List[Any]:
+    """The --created/updated/closed-after/-before filters, a date being local midnight."""
+    spans = []
+    for col in ("created", "updated", "closed"):
+        for side in ("after", "before"):
+            text = getattr(args, f"{col}_{side}")
+            if text is None:
+                continue
+            when = timeutil.parse(text, local=True)
+            if when is None:
+                raise Refused(f"invalid --{col}-{side} '{text}' (use YYYY-MM-DD or a timestamp)")
+            spans.append((f"{col}_at", when.isoformat(), side == "after"))
+    return spans
+
+
+def sort_ids(snap: Snapshot, ids: List[str], field: str, *, reverse: bool = False) -> List[str]:
+    """Times newest first, the rest ascending; `reverse` turns the field round, never the ties:
+    by id, or the default order for priority (bd 1.4)."""
+    if field not in SORT_FIELDS:
+        raise Refused(f"invalid sort field '{field}' (valid: {', '.join(SORT_FIELDS)})")
+    col = SORT_FIELDS[field]
+    if col == "priority":
+        return sorted(ids, key=lambda i: snap.issues[i][col], reverse=reverse)
+    ids = sorted(ids)
+    if col.endswith("_at"):
+        return sorted(ids, key=lambda i: timeutil.epoch_seconds(snap.issues[i][col])
+                      if snap.issues[i][col] else 0, reverse=not reverse)
+    return sorted(ids, key=lambda i: snap.issues[i][col] or "", reverse=reverse)
+
+
+def cmd_children(args, start: Path) -> int:
+    snap = Snapshot(connect(start))
+    if args.id not in snap.issues:
+        print(f'Error: no issue found matching "{args.id}"', file=sys.stderr)
+        return 1
+    ids = snap.select(include_closed=True, parent=args.id)
+    if args.json:
+        emit_json([snap.issue_object(i) for i in ids])
+        return 0
+    for issue_id in ids:
+        print(issue_line(snap, issue_id))
+    print(f"\n{len(ids)} children of {args.id}")
+    return 0
+
+
+def cmd_count(args, start: Path) -> int:
+    snap = Snapshot(connect(start))
+    ids = snap.select(statuses=[s.strip() for s in args.status.split(",")] if args.status else None,
+                      include_closed=True, parent=args.parent, issue_type=args.type,
+                      priority=parse_priority(args.priority), labels=labels_arg(args.label),
+                      assignee=args.assignee)
+    if args.by is None:
+        if args.json:
+            emit_object({"count": len(ids)})
+        else:
+            print(len(ids))
+        return 0
+    groups: Dict[str, int] = {}
+    for issue_id in ids:
+        row = snap.issues[issue_id]
+        names = {"status": [row["status"]], "type": [row["issue_type"]],
+                 "priority": [f"P{row['priority']}"],
+                 "assignee": [row["assignee"] or "(unassigned)"],
+                 "label": snap.labels.get(issue_id) or ["(no labels)"]}[args.by]
+        for name in names:
+            groups[name] = groups.get(name, 0) + 1
+    if args.json:
+        emit_object({"groups": [{"count": n, "group": g} for g, n in sorted(groups.items())],
+                     "total": len(ids)})
+        return 0
+    print(f"Total: {len(ids)}\n")
+    for name, n in sorted(groups.items()):
+        print(f"{name}: {n}")
+    return 0
+
+
+def cmd_version(args, start: Path) -> int:
+    if args.json:
+        emit_object({"version": __version__, "build": PROG, "branch": "",
+                     "latest_schema_migration": SCHEMA_VERSION,
+                     "latest_ignored_schema_migration": 0})
+    else:
+        print(f"{PROG} version {__version__}")
     return 0
 
 
@@ -254,6 +367,10 @@ def cmd_show(args, start: Path) -> int:
             print(f'Error fetching {issue_id}: no issue found matching "{issue_id}"',
                   file=sys.stderr)
     if not found:
+        if args.json:
+            emit_object({"error": "no issues found matching the provided IDs",
+                         "hint": "some IDs may reference deleted/purged records with no trace left "
+                                 "in the live database — try 'bd history <id>' to check"})
         return 1
     objs = {issue_id: snap.issue_object(issue_id, shape="show") for issue_id in found}
     if args.json:
@@ -713,13 +830,18 @@ def open_writer(args, start: Path, *, claim: bool = False) -> Writer:
 
 
 def report_issues(args, writer: Writer, ids: Sequence[str], verb: str, extra: str = "",
-                  snap: Optional[Snapshot] = None) -> int:
+                  snap: Optional[Snapshot] = None, *, shape: str = "write",
+                  single: bool = False) -> int:
     """The confirmation lines. Only --json needs a snapshot, scoped to the written issues: the
     line needs a title, and a snapshot of a 30k-issue store cost a write ten times its own
     work (workspace-7m8.24)."""
     if args.json:
         snap = snap or Snapshot(writer.conn, around=ids)
-        emit_json([snap.issue_object(i) for i in ids if i in snap.issues])
+        objs = [snap.issue_object(i, shape=shape) for i in ids if i in snap.issues]
+        if single:                    # bd prints one object, not an array, for these verbs
+            emit_object(objs[0])
+        else:
+            emit_json(objs)
         return 0
     if getattr(args, "quiet", False):
         return 0
@@ -935,7 +1057,7 @@ def cmd_create(args, start: Path) -> int:
         print(new_id)
         return 0
     if args.json:
-        emit_json(Snapshot(writer.conn, around=[new_id]).issue_object(new_id))
+        emit_object(Snapshot(writer.conn, around=[new_id]).issue_object(new_id, shape="write"))
         return 0
     if not args.quiet:
         print(f"✓ Created issue: {new_id} — {title}")
@@ -951,7 +1073,10 @@ def cmd_update(args, start: Path) -> int:
                       priority=None if args.priority is None else parse_priority(args.priority),
                       issue_type=args.type, status=args.status, assignee=args.assignee,
                       add_labels=labels_arg(args.add_label),
-                      remove_labels=labels_arg(args.remove_label), defer=args.defer)
+                      remove_labels=labels_arg(args.remove_label), defer=args.defer,
+                      force=args.force, clear_notes=args.clear_notes,
+                      set_metadata=args.set_metadata or [],
+                      unset_metadata=args.unset_metadata or [])
     return report_issues(args, writer, args.ids, "Updated issue:")
 
 
@@ -984,12 +1109,16 @@ def cmd_note(args, start: Path) -> int:
         raise Refused("note needs exactly one of <text> or --file")
     writer = open_writer(args, start)
     writer.note(args.id, text.rstrip("\n"))
-    return report_issues(args, writer, [args.id], "Note added to")
+    return report_issues(args, writer, [args.id], "Note added to", single=True)
 
 
 def cmd_comment(args, start: Path) -> int:
     writer = open_writer(args, start)
-    writer.comment(args.id, args.text)
+    comment_id = writer.comment(args.id, args.text)
+    if args.json:
+        row = writer.conn.execute("SELECT * FROM comments WHERE id = ?", (comment_id,)).fetchone()
+        emit_object({k: row[k] for k in ("id", "issue_id", "author", "text", "created_at")})
+        return 0
     return report_issues(args, writer, [args.id], "Comment added to")
 
 
@@ -1024,8 +1153,6 @@ def cmd_defer(args, start: Path) -> int:
     writer = open_writer(args, start)
     for issue_id in args.ids:
         if args.verb == "defer":
-            if not args.until:
-                raise Refused("defer needs --until <date>")
             writer.defer(issue_id, args.until)
         else:
             writer.undefer(issue_id)
@@ -1037,18 +1164,130 @@ def cmd_delete(args, start: Path) -> int:
     if not args.force:
         raise Refused(f"delete is permanent; repeat with --force to delete {', '.join(args.ids)}")
     writer = open_writer(args, start)
-    out = []
+    removed = 0
     for issue_id in args.ids:
         edges = writer.delete(issue_id)
-        out.append({"id": issue_id, "deleted": True, "dependencies_removed": edges})
+        removed += edges
         if not args.json:
             print(f"✓ Deleted {issue_id} (removed {edges} dependency link(s))")
     if args.json:
-        emit_json(out)
+        # references_updated: cairn leaves mentions in other issues' text alone (README).
+        out = {"dependencies_removed": removed, "references_updated": 0}
+        emit_object({"deleted": args.ids[0], **out} if len(args.ids) == 1 else
+                    {"deleted": args.ids, "deleted_ids": args.ids,
+                     "deleted_count": len(args.ids), **out})
     return 0
 
 
+def cmd_dep_list(args, start: Path) -> int:
+    if args.depends_on:
+        raise Refused("dep list takes one issue id")
+    snap = Snapshot(connect(start))
+    if args.issue not in snap.issues:
+        print(f'Error: no issue found matching "{args.issue}"', file=sys.stderr)
+        return 1
+    up = args.direction == "up"
+    edges = (snap.dependents_of if up else snap.deps_of).get(args.issue, [])
+    linked = [snap._linked(d["issue_id" if up else "depends_on_id"], d["type"]) for d in edges
+              if args.type in (None, d["type"])]
+    if args.json:
+        emit_json(linked)
+        return 0
+    for obj in linked:
+        about = (f"{obj['title']} [P{obj['priority']}] ({obj['status']})" if "title" in obj
+                 else "(missing)")
+        print(f"  {obj['id']}: {about} via {obj['dependency_type']}")
+    if not linked:
+        print(f"{args.issue} has no {'dependents' if up else 'dependencies'}")
+    return 0
+
+
+def cmd_link(args, start: Path) -> int:
+    args.action = "add"
+    return cmd_dep(args, start)
+
+
+def cmd_label(args, start: Path) -> int:
+    """bd's shapes: `label add|remove ID... LABEL[,LABEL]`, `label list ID`, `label list-all`."""
+    words = args.words
+    if args.action in ("list", "list-all"):
+        snap = Snapshot(connect(start))
+        if args.action == "list-all":
+            counts: Dict[str, int] = {}
+            for labels in snap.labels.values():
+                for label in labels:
+                    counts[label] = counts.get(label, 0) + 1
+            if args.json:
+                emit_json([{"label": k, "count": n} for k, n in sorted(counts.items())])
+            else:
+                for label, n in sorted(counts.items()):
+                    print(f"  {label}  ({n} issues)")
+            return 0
+        if len(words) != 1:
+            raise Refused("usage: label list <id>")
+        if words[0] not in snap.issues:
+            print(f'Error: no issue found matching "{words[0]}"', file=sys.stderr)
+            return 1
+        labels = list(snap.labels.get(words[0], []))
+        if args.json:
+            emit_json(labels)
+        else:
+            print("\n".join(f"  - {x}" for x in labels) or f"{words[0]} has no labels")
+        return 0
+    if len(words) < 2:
+        raise Refused(f"usage: label {args.action} <id>... <label>[,<label>]")
+    writer = open_writer(args, start)
+    for issue_id in words[:-1]:           # before any write: a label typed as an id changes nothing
+        if writer.conn.execute("SELECT 1 FROM issues WHERE id = ?", (issue_id,)).fetchone() is None:
+            raise WriteConflict(f'no issue found matching "{issue_id}" (several labels go in one '
+                                f"comma-separated argument: label {args.action} ID a,b)")
+    add, out = args.action == "add", []
+    for issue_id in words[:-1]:
+        for label in labels_arg([words[-1]]):
+            changed = writer.label(issue_id, label, add=add)
+            out.append({"issue_id": issue_id, "label": label, "status":
+                        "unchanged" if not changed else "added" if add else "removed"})
+    if args.json:
+        emit_json(out)
+    elif not args.quiet:
+        for item in out:
+            print(f"✓ {item['issue_id']}: label '{item['label']}' {item['status']}")
+    return 0
+
+
+def cmd_shorthand(args, start: Path) -> int:
+    """`assign ID WHO`, `priority ID P`, `tag ID LABEL`: `update` with one field."""
+    writer = open_writer(args, start)
+    if args.verb == "assign":
+        writer.update(args.id, assignee=args.value, force=args.force)
+    elif args.verb == "priority":
+        writer.update(args.id, priority=parse_priority(args.value))
+    else:
+        writer.update(args.id, add_labels=labels_arg([args.value]))
+    return report_issues(args, writer, [args.id], "Updated issue:", single=True)
+
+
+def cmd_quick(args, start: Path) -> int:
+    writer = open_writer(args, start)
+    print(writer.create(" ".join(args.title), issue_type=args.type or "task",
+                        priority=2 if args.priority is None else parse_priority(args.priority),
+                        labels=labels_arg(args.labels)))
+    return 0
+
+
+def cmd_unclaim(args, start: Path) -> int:
+    writer = open_writer(args, start)
+    for issue_id in args.ids:
+        writer.unclaim(issue_id, force=args.force)
+    return report_issues(args, writer, args.ids, "Unclaimed")
+
+
 def cmd_dep(args, start: Path) -> int:
+    if args.action == "list":
+        return cmd_dep_list(args, start)
+    if not args.depends_on:
+        raise Refused(f"usage: dep {args.action} <issue> <depends-on>")
+    args.type = args.type or "blocks"
     writer = open_writer(args, start)
     if args.action == "add":
         added = writer.dep_add(args.issue, args.depends_on, args.type)
@@ -1059,10 +1298,10 @@ def cmd_dep(args, start: Path) -> int:
     else:
         removed = writer.dep_remove(args.issue, args.depends_on)
         result = {"issue_id": args.issue, "depends_on_id": args.depends_on,
-                  "status": "removed", "removed": removed}
+                  "status": "removed", "removed": bool(removed)}
         text = f"✓ Removed dependency: {args.issue} no longer depends on {args.depends_on}"
     if args.json:
-        emit_json(result)
+        emit_object(result)
     elif not args.quiet:
         print(text)
     return 0
@@ -1072,7 +1311,8 @@ def cmd_remember(args, start: Path) -> int:
     writer = open_writer(args, start)
     new, related, near = writer.remember(args.key or "", args.value, force=args.force)
     if args.json:
-        emit_json({"key": args.key, "status": "created" if new else "updated"})
+        emit_object({"action": "remembered" if new else "updated", "key": args.key,
+                     "value": args.value})
     elif not args.quiet:
         print(f"{'Remembered' if new else 'Updated'} [{args.key}]: {args.value[:PREVIEW]}")
     if near and not args.quiet:
@@ -1091,7 +1331,7 @@ def cmd_forget(args, start: Path) -> int:
     writer = open_writer(args, start)
     old = writer.forget(args.key)
     if args.json:
-        emit_json({"key": args.key, "status": "deleted"})
+        emit_object({"deleted": "true", "key": args.key})
     elif not args.quiet:
         print(f"Forgot [{args.key}]: {old[:PREVIEW]}")
     return 0
@@ -1140,12 +1380,40 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("list", help="list issues (closed hidden unless --all or --status)")
     p.add_argument("-s", "--status", help="comma-separated stored statuses")
     p.add_argument("--all", action="store_true", help="include closed issues")
-    p.add_argument("-n", "--limit", type=int, default=50)
+    p.add_argument("-n", "--limit", type=int,
+                   help="at most N, 0 for all (default 50; with --all, all)")
+    p.add_argument("-a", "--assignee")
+    p.add_argument("--no-assignee", action="store_true")
+    p.add_argument("--sort", metavar="FIELD", help=", ".join(SORT_FIELDS))
+    p.add_argument("-r", "--reverse", action="store_true")
+    for name in ("created", "updated", "closed"):
+        for side in ("after", "before"):
+            p.add_argument(f"--{name}-{side}", metavar="DATE")
     p.add_argument("--parent", help="only direct children of this issue")
     p.add_argument("-t", "--type")
     p.add_argument("-p", "--priority")
     p.add_argument("-l", "--label", action="append")
     p.set_defaults(func=cmd_list)
+
+    p = sub.add_parser("children", help="direct children of an issue, closed ones too")
+    p.add_argument("id")
+    p.set_defaults(func=cmd_children)
+
+    p = sub.add_parser("count", help="count issues, closed ones too (--by-status, --by-label, ...)")
+    p.add_argument("-s", "--status")
+    p.add_argument("-a", "--assignee")
+    p.add_argument("-t", "--type")
+    p.add_argument("-p", "--priority")
+    p.add_argument("-l", "--label", action="append")
+    p.add_argument("--parent")
+    group = p.add_mutually_exclusive_group()
+    for by in ("status", "priority", "type", "assignee", "label"):
+        group.add_argument(f"--by-{by}", dest="by", action="store_const", const=by)
+    p.set_defaults(func=cmd_count)
+
+    sub.add_parser("status", help="store statistics (bd's name for stats)").set_defaults(
+        func=cmd_stats)
+    sub.add_parser("version", help="cairn's version").set_defaults(func=cmd_version)
 
     sub.add_parser("blocked", help="blocked issues and what blocks them").set_defaults(
         func=cmd_blocked)
@@ -1302,13 +1570,54 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--body-file", help="read the description from a file ('-' = stdin)")
     p.add_argument("--defer", metavar="DATE", help="create deferred until DATE")
     p.add_argument("--silent", action="store_true", help="print only the new id")
+    p.add_argument("--force", action="store_true",
+                   help="accepted for bd's sake; an id that was ever used is still refused")
     p.set_defaults(func=cmd_create)
+
+    p = writer_parser("q", "quick capture: create an issue, print only its id")
+    p.add_argument("title", nargs="+")
+    p.add_argument("-p", "--priority")
+    p.add_argument("-t", "--type")
+    p.add_argument("-l", "--labels", action="append")
+    p.set_defaults(func=cmd_quick)
+
+    for name, value, text in (("assign", "assignee", "set the assignee ('' clears it)"),
+                              ("priority", "priority", "set the priority"),
+                              ("tag", "label", "add a label")):
+        p = writer_parser(name, text)
+        p.add_argument("id")
+        p.add_argument("value", metavar=value)
+        if name == "assign":
+            p.add_argument("--force", action="store_true", help="take it from its holder")
+        p.set_defaults(func=cmd_shorthand)
+
+    p = writer_parser("unclaim", "release a claim: no assignee, status open")
+    p.add_argument("ids", nargs="+")
+    p.add_argument("--force", action="store_true", help="also when another actor holds it")
+    p.set_defaults(func=cmd_unclaim)
+
+    p = writer_parser("label", "label add|remove <id>... <label>[,<label>] | list <id> | list-all")
+    p.add_argument("action", choices=("add", "remove", "list", "list-all"))
+    p.add_argument("words", nargs="*", metavar="arg")
+    p.set_defaults(func=cmd_label)
+
+    p = writer_parser("link", "link <a> <b>: a depends on b")
+    p.add_argument("issue")
+    p.add_argument("depends_on")
+    p.add_argument("-t", "--type", default="blocks")
+    p.set_defaults(func=cmd_link)
 
     p = writer_parser("update", "change issues")
     p.add_argument("ids", nargs="+")
     p.add_argument("--title")
     issue_fields(p)
     p.add_argument("--append-notes")
+    p.add_argument("--clear-notes", action="store_true")
+    p.add_argument("--force", action="store_true",
+                   help="replace existing notes, take an issue from its holder, close over what "
+                        "`close` refuses")
+    p.add_argument("--set-metadata", action="append", metavar="KEY=VALUE")
+    p.add_argument("--unset-metadata", action="append", metavar="KEY")
     p.add_argument("-s", "--status")
     p.add_argument("--claim", action="store_true")
     p.add_argument("--add-label", action="append")
@@ -1321,7 +1630,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("ids", nargs="+")
     p.add_argument("-r", "--reason")
     p.add_argument("-f", "--force", action="store_true",
-                   help="close even with open blockers")
+                   help="close over open blockers, open children or another's claim")
     p.add_argument("--suggest-next", action="store_true",
                    help="after closing, list issues this close made ready")
     p.set_defaults(func=cmd_close)
@@ -1357,11 +1666,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--force", action="store_true")
     p.set_defaults(func=cmd_delete)
 
-    p = writer_parser("dep", "add or remove a dependency")
-    p.add_argument("action", choices=("add", "remove", "rm"))
+    p = writer_parser("dep", "add or remove a dependency, or list an issue's")
+    p.add_argument("action", choices=("add", "remove", "rm", "list"))
     p.add_argument("issue")
-    p.add_argument("depends_on")
-    p.add_argument("--type", default="blocks")
+    p.add_argument("depends_on", nargs="?")
+    p.add_argument("-t", "--type", help="default for add: blocks; for list: every type")
+    p.add_argument("--direction", choices=("down", "up"), default="down",
+                   help="list: down = dependencies, up = dependents")
     p.set_defaults(func=cmd_dep)
 
     p = writer_parser("remember", "set a memory (--key required)")

@@ -6,8 +6,8 @@ serialise on the database lock (busy_timeout makes the second one wait) instead
 of failing on a lock upgrade. The history row for a change is inserted in the
 same transaction as the change: a mutation without its event cannot commit.
 
-Semantics follow bd 1.1.2 where bd was measured (2026-10-15, throwaway store),
-with these deliberate differences:
+Semantics follow bd 1.4.2 (measured 2026-12-22 on throwaway stores; the older
+measurements on 1.1.2 still hold where not named), with these deliberate differences:
   - `--claim` is refused without an actor (bd falls back to git user.name,
     which collapses every session into one claimant);
   - stored status `blocked` cannot be written (blocked-ness is computed from
@@ -27,8 +27,8 @@ with these deliberate differences:
     blocker (the override is `close --force`), the default reason written, a
     closed issue left as it is (bd not measured).
 Measured and matched: a deferred or closed issue is not claimable; `close`
-refuses an issue with an open blocker unless forced; `--defer`/`--until` take
-an ISO date or timestamp, `+Nd`, `+Nw`, `+Nh` or `tomorrow`.
+refuses an issue with an open blocker unless forced; since bd
+1.3 a claim held by someone else, or an open child, refuses it too.
 """
 
 from __future__ import annotations
@@ -78,27 +78,57 @@ def now_iso() -> str:
     return timeutil.now_iso()
 
 
-RELATIVE_RE = re.compile(r"^\+(\d+)([hdw])$")
+RELATIVE_RE = re.compile(r"^([+-]?)(\d+)(min|h|d|w|m|y)$")
+STEPS = {"min": timedelta(minutes=1), "h": timedelta(hours=1), "d": timedelta(days=1),
+         "w": timedelta(weeks=1)}
+# bd 1.4 holds these for a claim it granted (its lease); they end with the claim.
+LEASE_FIELDS = ("lease_expires_at", "heartbeat_at")
+METADATA_KEY_RE = re.compile(r"^[^=\s]+$")
+
+
+def add_months(when: datetime, months: int) -> datetime:
+    """Calendar months, a day past the month's end running over (Jan 31 + 1m is Mar 3), as
+    Go's AddDate, which bd uses."""
+    year, month = divmod(when.year * 12 + when.month - 1 + months, 12)
+    return when.replace(year=year, month=month + 1, day=1) + timedelta(days=when.day - 1)
+
+
+def metadata_value(text: str) -> Any:
+    """`--set-metadata k=v` as bd types it (measured on 1.4.2): a JSON number, true, false and
+    null keep their type; everything else, quotes and braces included, is the text."""
+    try:
+        value = json.loads(text)
+    except ValueError:
+        return text
+    if isinstance(value, (str, list, dict)) or value != value or value in (
+            float("inf"), float("-inf")):
+        return text
+    return value
 
 
 def parse_when(text: str) -> str:
-    """A defer date as bd 1.1.2 accepts it (measured): an ISO date or timestamp,
-    `+Nh`, `+Nd`, `+Nw`, or `tomorrow` (now + 24 h). Parsed BEFORE a transaction
-    opens, so a bad date never leaves half a write behind."""
+    """A defer date as bd 1.4 accepts it (measured on 1.4.2): an ISO date or timestamp, an
+    offset `[+-]N` with unit min, h, d, w, m (months) or y, or `tomorrow` (now + 24 h). A
+    value without a zone is LOCAL time, so a date is local midnight: bd >= 1.3.4 reads it so
+    (1.1.2 took it as UTC). Not taken: bd's natural language beyond `tomorrow`. Parsed BEFORE
+    a transaction opens, so a bad date never leaves half a write behind."""
     now = datetime.now(timezone.utc).replace(microsecond=0)
     value = text.strip().lower()
     match = RELATIVE_RE.match(value)
     if match:
-        n, unit = int(match.group(1)), match.group(2)
-        when = now + {"h": timedelta(hours=n), "d": timedelta(days=n),
-                      "w": timedelta(weeks=n)}[unit]
+        n, unit = int(match.group(1) + match.group(2)), match.group(3)
+        try:
+            when = now + STEPS[unit] * n if unit in STEPS else add_months(
+                now, n * (12 if unit == "y" else 1))
+        except (OverflowError, ValueError):
+            raise WriteRefused(f"not a date: {text!r} is out of range") from None
     elif value == "tomorrow":
         when = now + timedelta(days=1)
     else:
-        parsed = timeutil.parse(text)
+        parsed = timeutil.parse(text, local=True)
         if parsed is None:
             raise WriteRefused(f"not a date: {text!r} (use YYYY-MM-DD, a timestamp, "
-                               "+Nh, +Nd, +Nw or tomorrow)")
+                               "+N with min, h, d, w, m or y, or tomorrow)")
         when = parsed
     return when.strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -192,7 +222,18 @@ class Writer:
             if reason is not None and col == "status":
                 data["reason"] = reason
             self._event(now, "field_change", data, issue_id=row["id"])
+        if {"assignee", "status"} & set(changed):
+            self._end_lease(now, row)
         return changed
+
+    def _end_lease(self, now: str, row: sqlite3.Row) -> None:
+        """An imported lease belongs to the claim bd granted. cairn grants none, so a change of
+        holder or status drops it rather than exporting it as live."""
+        extra = json.loads(row["extra"]) if row["extra"] else {}
+        if any(extra.pop(field, None) is not None for field in LEASE_FIELDS):
+            for field in LEASE_FIELDS:
+                extra.pop(field, None)
+            self._write_extra(now, row["id"], extra)
 
     # -- ids ----------------------------------------------------------------
 
@@ -292,8 +333,26 @@ class Writer:
                append_notes: Optional[str] = None, priority: Optional[int] = None,
                issue_type: Optional[str] = None, status: Optional[str] = None,
                assignee: Optional[str] = None, add_labels: Sequence[str] = (),
-               remove_labels: Sequence[str] = (), defer: Optional[str] = None) -> None:
+               remove_labels: Sequence[str] = (), defer: Optional[str] = None,
+               force: bool = False, clear_notes: bool = False,
+               set_metadata: Sequence[str] = (), unset_metadata: Sequence[str] = ()) -> None:
+        """`force` overrides what bd >= 1.3 refuses without it: taking an in-progress issue
+        from its holder, replacing notes that are there (bd >= 1.4), and what `close` refuses."""
         defer_until = parse_when(defer) if defer else None
+        if notes is not None and append_notes is not None:
+            raise WriteConflict("cannot specify both --notes and --append-notes")
+        if notes is not None and clear_notes:
+            raise WriteConflict("cannot specify both --notes and --clear-notes")
+        if notes == "":
+            raise WriteConflict('--notes "" would clear the notes field (an empty command '
+                                "substitution is the usual accident); use --clear-notes to clear "
+                                "it deliberately")
+        metadata: Dict[str, Any] = {}
+        for item in set_metadata:
+            key, eq, value = item.partition("=")
+            if not eq or not METADATA_KEY_RE.match(key):
+                raise WriteConflict(f'invalid --set-metadata: expected key=value, got "{item}"')
+            metadata[key] = metadata_value(value)
         if status is not None:
             self._check_status(status)
         if priority is not None and not 0 <= priority <= 4:
@@ -311,16 +370,25 @@ class Writer:
                 if value is not None:
                     changes[col] = value
             if assignee is not None:
+                if (assignee or None) != row["assignee"] and not force:
+                    self._refuse_other_holder(row, "reassign")
                 changes["assignee"] = assignee or None
             if notes is not None:
-                changes["notes"] = notes or None
+                if row["notes"] and row["notes"] != notes and not force:
+                    raise WriteConflict(
+                        f"{issue_id}: --notes would replace existing notes; use --force to "
+                        "overwrite (or --append-notes to preserve history)")
+                changes["notes"] = notes
+            elif clear_notes:
+                changes["notes"] = None
             if append_notes is not None:
                 base = changes.get("notes", row["notes"])
                 changes["notes"] = f"{base}\n{append_notes}" if base else append_notes
             if status == "closed":
                 # The same close as `close`, not a way round its refusal.
                 if row["status"] != "closed":
-                    self._refuse_open_blockers(issue_id)
+                    if not force:
+                        self._refuse_close(row, override="--force")
                     changes.update(self._status_changes(now, row, status))
                     changes["close_reason"] = close_reason = DEFAULT_CLOSE_REASON
             elif status is not None:
@@ -331,6 +399,8 @@ class Writer:
                 changes.update(self._status_changes(now, row, "deferred"))
                 changes["defer_until"] = defer_until
             self._set(now, row, changes, reason=close_reason)
+            if metadata or unset_metadata:
+                self._set_metadata(now, issue_id, metadata, unset_metadata)
             for label in dict.fromkeys(add_labels):
                 if self.conn.execute("INSERT OR IGNORE INTO labels(issue_id, label) VALUES (?, ?)",
                                      (issue_id, label)).rowcount:
@@ -339,6 +409,25 @@ class Writer:
                 if self.conn.execute("DELETE FROM labels WHERE issue_id = ? AND label = ?",
                                      (issue_id, label)).rowcount:
                     self._label_event(now, issue_id, "label_removed", label)
+
+    def _set_metadata(self, now: str, issue_id: str, changes: Dict[str, Any],
+                      unset: Sequence[str]) -> None:
+        """Metadata has no column: it lives in `extra`, where an import puts bd's."""
+        extra = json.loads(self._issue(issue_id)["extra"] or "{}")
+        old = extra.get("metadata") or {}
+        new = {k: v for k, v in {**old, **changes}.items() if k not in unset}
+        if json.dumps(new, sort_keys=True) == json.dumps(old, sort_keys=True):
+            return
+        extra.pop("metadata", None)
+        if new:
+            extra["metadata"] = new
+        self._write_extra(now, issue_id, extra)
+        self._event(now, "field_change", {"field": "metadata", "old_value": old or None,
+                                          "new_value": new or None}, issue_id=issue_id)
+
+    def _write_extra(self, now: str, issue_id: str, extra: Dict[str, Any]) -> None:
+        self.conn.execute("UPDATE issues SET extra = ?, updated_at = ? WHERE id = ?",
+                          (json.dumps(extra, sort_keys=True) if extra else None, now, issue_id))
 
     def _label_event(self, now: str, issue_id: str, kind: str, label: str) -> None:
         self.conn.execute("UPDATE issues SET updated_at = ? WHERE id = ?", (now, issue_id))
@@ -386,6 +475,7 @@ class Writer:
             if fresh["status"] in ("closed", "deferred"):
                 raise WriteConflict(f"issue {row['id']} not claimable: status {fresh['status']}")
             raise WriteConflict(f"issue {row['id']} already claimed by {fresh['assignee']}")
+        self._end_lease(now, row)
         if not row["started_at"]:
             self._event(now, "field_change",
                         {"field": "started_at", "old_value": None, "new_value": now},
@@ -412,18 +502,38 @@ class Writer:
     def close(self, issue_id: str, reason: Optional[str] = None, *,
               force: bool = False) -> bool:
         """False when the issue was already closed: bd 1.1.2 leaves it untouched
-        (measured), reason and all. An open `blocks` dependency refuses the close
-        unless forced, as in bd."""
+        (measured), reason and all. Unless forced, refused as bd >= 1.3 refuses it: over an
+        open `blocks` dependency, over an open child, and on an issue in progress under
+        another actor."""
         with self.transaction() as now:
             row = self._issue(issue_id)
             if row["status"] == "closed":
                 return False
             if not force:
-                self._refuse_open_blockers(issue_id, override="--force")
+                self._refuse_close(row, override="--force")
             changes = self._status_changes(now, row, "closed")
             changes["close_reason"] = reason or DEFAULT_CLOSE_REASON
             self._set(now, row, changes, reason=changes["close_reason"])
         return True
+
+    def _refuse_other_holder(self, row: sqlite3.Row, what: str) -> None:
+        """bd >= 1.3 (measured): only a claim that is live, an issue in progress, is protected."""
+        if row["status"] == "in_progress" and row["assignee"] not in (None, "", self.actor):
+            raise WriteConflict(
+                f"cannot {what} {row['id']}: held by \"{row['assignee']}\" (in_progress), actor "
+                f"is \"{self.actor}\"; pass --force only if that claim is abandoned or its "
+                "holder agrees")
+
+    def _refuse_close(self, row: sqlite3.Row, *, override: str) -> None:
+        self._refuse_other_holder(row, "close")
+        self._refuse_open_blockers(row["id"], override=override)
+        children = self.conn.execute(
+            "SELECT COUNT(*) FROM dependencies d JOIN issues i ON i.id = d.issue_id "
+            "WHERE d.depends_on_id = ? AND d.type = ? AND i.status != 'closed'",
+            (row["id"], PARENT_TYPE)).fetchone()[0]
+        if children:
+            raise WriteConflict(f"cannot close {row['id']}: {children} open child issue(s); close "
+                                f"children first or use {override} to override")
 
     def _refuse_open_blockers(self, issue_id: str, *, override: Optional[str] = None) -> None:
         """An open `blocks` dependency refuses a close, whichever verb asks for it."""
@@ -442,8 +552,39 @@ class Writer:
             row = self._issue(issue_id)
             self._set(now, row, self._status_changes(now, row, "open"))
 
-    def defer(self, issue_id: str, until: str) -> None:
-        defer_until = parse_when(until)
+    def unclaim(self, issue_id: str, *, force: bool = False) -> None:
+        """Release a claim: no assignee, status open (bd >= 1.3)."""
+        with self.transaction() as now:
+            row = self._issue(issue_id)
+            if row["status"] == "closed":
+                raise WriteConflict(f"cannot unclaim closed issue {issue_id}")
+            if not row["assignee"]:
+                raise WriteConflict(f"issue {issue_id} is not assigned")
+            if row["assignee"] != self.actor and not force:
+                raise WriteConflict(f"cannot unclaim {issue_id}: held by \"{row['assignee']}\", "
+                                    f"actor is \"{self.actor}\" (--force releases it anyway)")
+            changes = (self._status_changes(now, row, "open")
+                       if row["status"] == "in_progress" else {})
+            changes["assignee"] = None
+            self._set(now, row, changes)
+
+    def label(self, issue_id: str, label: str, *, add: bool) -> bool:
+        """Add or remove one label; False when nothing changed."""
+        if not label.strip():
+            raise WriteRefused("an empty label")
+        with self.transaction() as now:
+            self._issue(issue_id)
+            cur = self.conn.execute(
+                "INSERT OR IGNORE INTO labels(issue_id, label) VALUES (?, ?)" if add else
+                "DELETE FROM labels WHERE issue_id = ? AND label = ?", (issue_id, label))
+            if not cur.rowcount:
+                return False
+            self._label_event(now, issue_id, "label_added" if add else "label_removed", label)
+        return True
+
+    def defer(self, issue_id: str, until: Optional[str] = None) -> None:
+        """Without a date the issue is parked until `undefer`, as in bd."""
+        defer_until = parse_when(until) if until else None
         with self.transaction() as now:
             row = self._issue(issue_id)
             changes = self._status_changes(now, row, "deferred")

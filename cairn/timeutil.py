@@ -15,9 +15,10 @@ _STAMP_RE = re.compile(
     r"\s*(Z|z|[+-]\d{2}:?\d{2})?$")
 
 
-def parse(stamp: Optional[str]) -> Optional[datetime]:
+def parse(stamp: Optional[str], *, local: bool = False) -> Optional[datetime]:
     """Return an aware UTC datetime, or None when `stamp` is empty or malformed.
-    A value without an offset is taken as UTC; a date alone is midnight UTC."""
+    A value without an offset is taken as UTC, a date alone as midnight; `local` takes both
+    in the machine's time zone instead, for a date a person typed."""
     if not isinstance(stamp, str):
         return None
     match = _STAMP_RE.match(stamp.strip())
@@ -30,6 +31,11 @@ def parse(stamp: Optional[str]) -> Optional[datetime]:
                          int(minute or 0), int(second or 0), micro, tzinfo=timezone.utc)
     except ValueError:
         return None
+    if not offset and local:
+        try:
+            return value.replace(tzinfo=None).astimezone(timezone.utc)
+        except (OverflowError, OSError, ValueError):
+            return None
     if offset and offset not in ("Z", "z"):
         sign = 1 if offset[0] == "+" else -1
         digits = offset[1:].replace(":", "")

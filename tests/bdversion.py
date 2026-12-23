@@ -23,17 +23,20 @@ VERSION = bd_version()
 # needs --force; --assignee over another actor's in_progress claim needs --force
 # (or `bd reclaim`); closing an issue assigned to another actor is refused;
 # create --id over an existing id fails instead of replacing; an issue's
-# dependencies are listed by target id, not by edge id. cairn's verbs keep 1.1.2's
-# rules (README, "Migrating from other bd versions").
+# dependencies are listed by target id, not by edge id. Since 0.10.0 cairn's verbs follow
+# the newer rules (README, "Following bd 1.4").
 STRICT_CLOSE = STRICT_TAKEOVER = CREATE_ID_REFUSED = TARGET_DEP_ORDER = VERSION >= (1, 3)
-# Read-side differences seen on 1.3.1 and not analysed: `show` adds a `revision`
-# field; `ready` orders issues differently. The shadow comparison reports them;
-# they do not touch the export, so a migration is unaffected.
+# Measured 2026-12-22 on 1.3.4, 1.4.0 and 1.4.2: a bare date is local midnight (1.1.2: UTC);
+# `ready` lists the oldest first within a priority.
+LOCAL_DATES = VERSION >= (1, 3, 4)
+# Read-side differences: `show` adds a `revision` field, which cairn has no use for.
+# The shadow comparison reports it; it does not touch the export, so a migration is
+# unaffected. (Before 1.3 `ready` listed the newest first; the comparison takes either.)
 # Measured 2026-11-08 with dev/measure-bd-version.sh on 1.1.2, 1.3.1 and 1.3.4: the Dolt history
 # reads the same on all three (memories in config kv.memory.*), but 1.3 keeps its events table in
 # dolt_ignore, so actors come only from auto-commit messages (README, the version table).
 KNOWN_READ_DIFFERENCES = (
-    (r"^show \S+: bd and cairn differ in \['revision'\]$", r"^ready order: ")
+    (r"^show \S+: bd and cairn differ in \['revision'\]$",)
     if VERSION >= (1, 3) else ())
 
 

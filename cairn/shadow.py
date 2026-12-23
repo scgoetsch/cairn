@@ -262,6 +262,8 @@ def diff(store_dir: Path, workspace: Path, bd: str = "bd", now: Optional[str] = 
         # cannot hide an ordering bug.
         theirs_common = [i for i in dict.fromkeys(bd_ready) if i in set(ours)]
         ours_common = [i for i in ours if i in set(bd_ready)]
+        if theirs_common == snap.ordered(ours_common):
+            ours_common = theirs_common         # bd before 1.3 lists the newest first
         first = next((i for i, (a, b) in enumerate(zip(theirs_common, ours_common)) if a != b),
                      None)
         if first is not None:

@@ -292,26 +292,36 @@ class DisagreementTest(ShadowCase):
         self.assertEqual(self.differences(), ["ready: only in bd: ['t-p']"])
 
     def test_ready_order(self):
-        rows = ROWS + [issue("t-y", priority=1, created_at="2026-09-11T10:00:00Z")]
+        rows = ROWS + [issue("t-y", priority=4, created_at="2026-09-11T10:00:00Z")]
         write_jsonl(self.stub_dir / "answers" / "export.jsonl", rows)
-        newer = bd_object("t-y", priority=1, created_at="2026-09-11T10:00:00Z")
+        newer = bd_object("t-y", priority=4, created_at="2026-09-11T10:00:00Z")
         self.answer("all", self.answers["all"] + [newer])
         self.answer("show-t-y", [newer])
-        self.answer("ready", [{"id": "t-x"}, {"id": "t-y"}])      # cairn says newest first
+        self.answer("ready", [{"id": "t-y"}, {"id": "t-x"}])      # against priority
         self.assertEqual(self.differences(),
-                         ["ready order: differs from position 0 (bd t-x, cairn t-y)"])
+                         ["ready order: differs from position 0 (bd t-y, cairn t-x)"])
 
     def test_ready_order_is_still_checked_when_the_sets_differ(self):
+        rows = ROWS + [issue("t-y", priority=4, created_at="2026-09-11T10:00:00Z")]
+        write_jsonl(self.stub_dir / "answers" / "export.jsonl", rows)
+        newer = bd_object("t-y", priority=4, created_at="2026-09-11T10:00:00Z")
+        self.answer("all", self.answers["all"] + [newer])
+        self.answer("show-t-y", [newer])
+        self.answer("ready", [{"id": "t-y"}, {"id": "t-x"}, {"id": "t-p"}])
+        self.assertEqual(self.differences(), [
+            "ready: only in bd: ['t-p']",
+            "ready order: differs from position 0 (bd t-y, cairn t-x)",
+        ])
+
+    def test_ready_order_of_either_bd_generation_is_accepted(self):
         rows = ROWS + [issue("t-y", priority=1, created_at="2026-09-11T10:00:00Z")]
         write_jsonl(self.stub_dir / "answers" / "export.jsonl", rows)
         newer = bd_object("t-y", priority=1, created_at="2026-09-11T10:00:00Z")
         self.answer("all", self.answers["all"] + [newer])
         self.answer("show-t-y", [newer])
-        self.answer("ready", [{"id": "t-x"}, {"id": "t-y"}, {"id": "t-p"}])
-        self.assertEqual(self.differences(), [
-            "ready: only in bd: ['t-p']",
-            "ready order: differs from position 0 (bd t-x, cairn t-y)",
-        ])
+        for order in (("t-x", "t-y"), ("t-y", "t-x")):         # oldest first, newest first
+            self.answer("ready", [{"id": i} for i in order])
+            self.assertEqual(self.run_shadow().differences, [], order)
 
     def test_repeated_ids_in_bds_answer_are_reported_not_crashed_on(self):
         self.answer("ready", [{"id": "t-x"}, {"id": "t-x"}])

@@ -142,8 +142,11 @@ class HookContractTest(StoreCase):
 
     def test_show_fails_only_when_no_id_is_found(self):
         code, out, err = self.cli("show", "t-nope", "t-nope2", "--json")
-        self.assertEqual((code, out), (1, ""))
+        self.assertEqual(code, 1)
+        self.assertEqual(json.loads(out)["error"], "no issues found matching the provided IDs")
         self.assertEqual(err.count("no issue found matching"), 2)
+        code, out, err = self.cli("show", "t-nope")
+        self.assertEqual((code, out), (1, ""))
 
 
 class RefusalTest(StoreCase):
