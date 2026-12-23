@@ -113,6 +113,23 @@ class StoreMemoryTest(StoreCase):
         self.assertEqual(result["notes"],
                          ["memory second refers to issue t-404, which is not in this store"])
 
+    def test_a_supersedes_link_to_a_deleted_key_is_lineage_and_only_that(self):
+        ledger = self.workspace / "ledger.json"
+        ledger.write_text(json.dumps(
+            {"k-gone": {"first_seen": "2026-08-09", "deleted_at": "2026-09-30"}}),
+            encoding="utf-8")
+        self.build([memory("new", "supersedes::[[k-gone]]")], ledger_path=ledger)
+        code, out, _ = self.cli("check", "--json")
+        result = json.loads(out)
+        self.assertEqual((code, result["errors"]), (0, []))
+        self.assertEqual(result["notes"],
+                         ["lineage: memory new -supersedes-> k-gone (deleted 2026-09-30)"])
+        # a target that never existed, and any other relation, are still errors
+        self.build([memory("new", "supersedes::[[k-typo]] refines::[[k-gone]]")],
+                   ledger_path=ledger)
+        code, out, _ = self.cli("check", "--json")
+        self.assertEqual((code, len(json.loads(out)["errors"])), (1, 2))
+
     def test_extra_prefixes_come_from_the_environment(self):
         rows = [memory("src", "see [[WS-abc]] and [[t-404]]"), issue("t-1")]
         conn, _ = self.build(rows, env={})

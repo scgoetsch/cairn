@@ -21,7 +21,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 QUERIES = {
     "used_ids": "SELECT DISTINCT id FROM dolt_history_issues ORDER BY id",
@@ -43,17 +43,40 @@ class DoltError(Exception):
     """The dolt CLI is missing or a query failed."""
 
 
+def _configured_repo(path: Path) -> Optional[Path]:
+    """The repository bd's own metadata.json names (mode and database), when it is there.
+    A server-mode directory can hold others beside it (bd leaves a `__gc_probe`), and can be
+    a Dolt repository itself."""
+    for beads in (path, path / ".beads"):
+        try:
+            meta = json.loads((beads / "metadata.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        name = meta.get("dolt_database") if isinstance(meta, dict) else None
+        if isinstance(name, str) and name:
+            sub = "dolt" if meta.get("dolt_mode") == "server" else "embeddeddolt"
+            repo = beads / sub / name
+            if (repo / ".dolt").is_dir():
+                return repo
+    return None
+
+
 def find_dolt_repo(path: Path) -> Path:
     """Accept the Dolt repository itself, or a `.beads` / `embeddeddolt` directory
     holding exactly one."""
     path = path.resolve()
     if (path / ".dolt").is_dir():
         return path
+    named = _configured_repo(path)
+    if named is not None:
+        return named
     # embedded mode keeps .beads/embeddeddolt/<db>; server mode .beads/dolt/<db>
     for base in (path, path / "embeddeddolt", path / ".beads" / "embeddeddolt",
                  path / "dolt", path / ".beads" / "dolt"):
         if base.is_dir():
             repos = [p for p in sorted(base.iterdir()) if (p / ".dolt").is_dir()]
+            if base == path and path.name == ".beads":
+                continue                  # `.beads/dolt` may be a repository AND hold bd's
             if len(repos) == 1:
                 return repos[0]
             if len(repos) > 1:

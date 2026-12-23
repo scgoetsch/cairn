@@ -233,6 +233,48 @@ class ReaderTest(unittest.TestCase):
         with self.assertRaises(dolthistory.HistoryError):
             self.read(export=export)
 
+    def test_a_clock_set_back_does_not_reorder_the_history(self):
+        self.build()
+        self.commit("UPDATE issues SET status = 'open' WHERE id = 't-1.1'; "
+                    "UPDATE issues SET title = 'late' WHERE id = 't-1'")
+        self.dolt("sql", "-q", "UPDATE issues SET title = 'last' WHERE id = 't-1'")
+        self.dolt("add", "-A")
+        self.dolt("commit", "-m", "clock back", "--date", "2026-05-01T10:01:30")
+        export = [dict(self.EXPORT[0], title="last"), *self.EXPORT[1:]]
+        events, manifest = self.read(export=export)
+        titles = [e["data"]["new_value"] for e in sorted(events, key=lambda e: e["_order"])
+                  if e["kind"] == "field_change" and e["data"]["field"] == "title"]
+        self.assertEqual(titles, ["second title", "late", "last"])
+        self.assertTrue(any("dated before their parent" in w for w in manifest["warnings"]))
+
+    def test_an_ephemeral_issue_needs_no_history_and_an_ordinary_one_does(self):
+        self.build()
+        wisp = {"_type": "issue", "id": "t-wisp-a", "title": "w", "status": "open"}
+        _, manifest = self.read(export=[*self.EXPORT, dict(wisp, ephemeral=True)])
+        self.assertTrue(any("t-wisp-a" in x for x in manifest["left_behind"]))
+        with self.assertRaisesRegex(dolthistory.HistoryError, "t-wisp-a: no Dolt history"):
+            self.read(export=[*self.EXPORT, wisp])
+
+    def test_a_dependency_on_something_outside_the_store_is_carried(self):
+        self.build()
+        self.commit("ALTER TABLE dependencies ADD COLUMN depends_on_wisp_id varchar(255); "
+                    "ALTER TABLE dependencies ADD COLUMN depends_on_external varchar(255)")
+        self.commit("INSERT INTO dependencies (id, issue_id, type, depends_on_external) "
+                    "VALUES ('d2', 't-1', 'related', 'other:x-1'); INSERT INTO dependencies "
+                    "(id, issue_id, type, depends_on_wisp_id) VALUES ('d3', 't-1', 'blocks', 't-wisp-a')")
+        self.commit("DELETE FROM dependencies WHERE id = 'd2'")
+        events, _ = self.read(export=self.EXPORT)
+        self.assertEqual(sorted((e["kind"], e["data"]["depends_on_id"]) for e in events
+                                if e["kind"].startswith("dependency_")),
+                         [("dependency_added", "other:x-1"), ("dependency_added", "t-1"),
+                          ("dependency_added", "t-wisp-a"), ("dependency_removed", "other:x-1")])
+
+    def test_uncommitted_changes_are_named_as_the_cause(self):
+        self.build()
+        self.dolt("sql", "-q", "UPDATE config SET `value` = 'four' WHERE `key` = 'kv.memory.m'")
+        with self.assertRaisesRegex(dolthistory.HistoryError, r"never committed.*config.*DOLT_COMMIT"):
+            self.read(export=[*self.EXPORT[:2], dict(self.EXPORT[2], value="four")])
+
     def test_an_embedded_and_a_server_store_side_by_side_are_refused(self):
         self.build()
         shutil.copytree(self.repo, self.tmp / ".beads" / "dolt" / "workspace")

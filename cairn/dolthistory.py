@@ -161,12 +161,18 @@ class Reader:
     def commits(self) -> Dict[str, Tuple[int, str]]:
         rows = self.q("SELECT commit_hash, committer, date, message FROM dolt_log")
         self.messages = {r["commit_hash"]: r.get("message") or "" for r in rows}
-        merges = self.q("SELECT commit_hash FROM dolt_commit_ancestors "
-                        "GROUP BY commit_hash HAVING COUNT(*) > 1")
+        ancestors = self.q("SELECT commit_hash, parent_hash FROM dolt_commit_ancestors")
+        merges = [c for c, n in Counter(a["commit_hash"] for a in ancestors).items() if n > 1]
         if merges:
             raise HistoryError(f"the Dolt history has {len(merges)} merge commit(s); this reader "
                                "handles a linear history only")
-        ordered = sorted(rows, key=lambda r: (r["date"], r["commit_hash"]))
+        ordered = self._oldest_first(rows, {a["commit_hash"]: a.get("parent_hash")
+                                            for a in ancestors})
+        backwards = sum(1 for a, b in zip(ordered, ordered[1:]) if b["date"] < a["date"])
+        if backwards:
+            self.manifest["warnings"].append(
+                f"{backwards} commit(s) are dated before their parent (the clock was set back); "
+                "events are in commit order and keep the dates Dolt recorded")
         self.manifest["read"]["commits"] = len(rows)
         self.manifest["committers"] = sorted({r["committer"] for r in rows})
         timeline = {r["commit_hash"]: (i, iso(r["date"], fraction=True) or "")
@@ -176,6 +182,24 @@ class Reader:
             raise HistoryError(f"{len(bad)} Dolt commit date(s) this reader cannot parse "
                                f"(first: {bad[0]}); refusing rather than misplace events")
         return timeline
+
+    @staticmethod
+    def _oldest_first(rows: List[Dict[str, Any]],
+                      parent: Dict[str, Optional[str]]) -> List[Dict[str, Any]]:
+        """The log in parent-to-child order. Not by date: a clock that steps back dates a
+        commit before its parent, and the older state would then be replayed last."""
+        by_hash = {r["commit_hash"]: r for r in rows}
+        parents = {parent.get(h) for h in by_hash}
+        tips = [h for h in by_hash if h not in parents]
+        chain: List[Dict[str, Any]] = []
+        at = tips[0] if len(tips) == 1 else None
+        while at in by_hash and len(chain) < len(rows):
+            chain.append(by_hash[at])
+            at = parent.get(at)
+        if len(chain) != len(rows):
+            raise HistoryError(f"the Dolt log's {len(rows)} commits are not one chain of parents "
+                               f"({len(tips)} tip(s), {len(chain)} reachable)")
+        return chain[::-1]
 
     def actors(self) -> Dict[str, str]:
         """The actor of each commit, from the rows bd's events table gained in it; a commit
@@ -266,13 +290,17 @@ def read_history(query: Query, *, export: Optional[Sequence[Dict[str, Any]]] = N
     # parents: a parent-child dependency added in the commit that created the child
     parents: Dict[Tuple[str, str], str] = {}
     dep_rows: List[Dict[str, Any]] = []
+    targets: List[str] = []
     if "dependencies" in tables:
         dep_cols = {row["Field"] for row in query("DESCRIBE dependencies")}
         target = "depends_on_issue_id" if "depends_on_issue_id" in dep_cols else "depends_on_id"
-        dep_rows = r.diff("dependencies", ("issue_id", target, "type"))
+        # A link to a wisp or to something outside the store has its target in another column.
+        targets = [target, *(c for c in ("depends_on_wisp_id", "depends_on_external")
+                             if c in dep_cols)]
+        dep_rows = r.diff("dependencies", ("issue_id", "type", *targets))
         for d in dep_rows:
             if d["diff_type"] == "added" and d.get("to_type") == "parent-child":
-                parents[(d["to_issue_id"], d["to_commit"])] = d[f"to_{target}"]
+                parents[(d["to_issue_id"], d["to_commit"])] = d.get(f"to_{target}")
 
     # issues
     notes_seen: set = set()
@@ -338,7 +366,20 @@ def read_history(query: Query, *, export: Optional[Sequence[Dict[str, Any]]] = N
                  memory_key=key, key=("deleted",))
     r.manifest["config_changes_not_memories"] = other_config
     if export is not None:
-        _check_last_state(export, last_issue, last_memory, diff_cols)
+        try:
+            wisps = _check_last_state(export, last_issue, last_memory, diff_cols)
+        except HistoryError as exc:
+            pending = [s["table_name"] for s in query("SELECT table_name FROM dolt_status")]
+            if not pending:
+                raise
+            raise HistoryError(f"{exc} The store has changes bd never committed to Dolt (table "
+                               f"{', '.join(sorted(set(pending)))}): `bd sql \"CALL DOLT_COMMIT("
+                               "'-a','-m','pending')\"` commits them (`bd vc commit` leaves out "
+                               "config, where memories live); then take the export again.") from exc
+        if wisps:
+            r.manifest["left_behind"].append(
+                f"the history of {len(wisps)} ephemeral issue(s) ({', '.join(wisps[:5])}): bd "
+                "keeps none in Dolt; the issues themselves come with the export")
 
     # labels, dependencies, comments
     if "labels" in tables:
@@ -357,10 +398,14 @@ def read_history(query: Query, *, export: Optional[Sequence[Dict[str, Any]]] = N
             r.manifest["dropped"][f"dependency_{d['diff_type']}"] += 1
             continue
         side = "to" if d["diff_type"] == "added" else "from"
-        target = next(k for k in d if k.startswith(f"{side}_depends_on"))
+        # dolt's JSON leaves a null column out of the row
+        on = next((d[f"{side}_{c}"] for c in targets if d.get(f"{side}_{c}")), None)
+        if on is None:
+            r.manifest["dropped"][f"dependency_{d['diff_type']} without a target"] += 1
+            continue
         emit(d["to_commit"], f"dependency_{d['diff_type']}",
-             {"depends_on_id": d[target], "type": d[f"{side}_type"]},
-             issue_id=d[f"{side}_issue_id"], key=(d[target], d[f"{side}_type"]))
+             {"depends_on_id": on, "type": d[f"{side}_type"]},
+             issue_id=d[f"{side}_issue_id"], key=(on, d[f"{side}_type"]))
     if "comments" in tables:
         for d in r.diff("comments", ("id", "issue_id", "author")):
             if d["diff_type"] == "added":
@@ -398,10 +443,12 @@ def read_history(query: Query, *, export: Optional[Sequence[Dict[str, Any]]] = N
 
 def _check_last_state(export: Sequence[Dict[str, Any]],
                       last_issue: Dict[str, Optional[Dict[str, Any]]],
-                      last_memory: Dict[str, Optional[str]], columns: Sequence[str]) -> None:
+                      last_memory: Dict[str, Optional[str]], columns: Sequence[str]) -> List[str]:
     """The history must end where the export is: else the copy is stale, the log has gaps, or
-    this bd keeps something where the reader does not look. Refuse, naming the first few."""
+    this bd keeps something where the reader does not look. Refuse, naming the first few.
+    Returns the ephemeral issues, which have no Dolt history to compare."""
     wrong: List[str] = []
+    without: List[str] = []
     seen_issues, seen_memories = set(), set()
     for row in export:
         if row.get("_type") == "memory":
@@ -415,6 +462,9 @@ def _check_last_state(export: Sequence[Dict[str, Any]],
             issue_id = row.get("id")
             seen_issues.add(issue_id)
             state = last_issue.get(issue_id)
+            if state is None and issue_id not in last_issue and row.get("ephemeral") is True:
+                without.append(str(issue_id))     # bd keeps wisps in a table Dolt ignores
+                continue
             if state is None:
                 wrong.append(f"issue {issue_id}: no Dolt history")
                 continue
@@ -430,6 +480,7 @@ def _check_last_state(export: Sequence[Dict[str, Any]],
         raise HistoryError(f"the Dolt history does not end at the export ({len(wrong)} "
                            f"difference(s); first: {'; '.join(wrong[:3])}). Use the export and "
                            "the Dolt store of the same bd, taken together.")
+    return without
 
 
 def _export_value(column: str, value: Any) -> Any:

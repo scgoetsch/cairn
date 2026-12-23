@@ -608,6 +608,10 @@ def check(conn: sqlite3.Connection) -> Dict[str, List[str]]:
             continue
         if target == source:
             errors.append(f"self link: memory {source}")
+        elif target in tombstones and target not in keys and edge["relation"] == "supersedes":
+            # What replacing a memory leaves on purpose: the new body names the key it replaced.
+            notes.append(f"lineage: memory {source} -supersedes-> {target} "
+                         f"(deleted {tombstones[target]})")
         elif target not in keys:
             why = (f" (deleted {tombstones[target]})" if target in tombstones else "")
             errors.append(f"dangling link: memory {source} -{edge['relation']}-> {target}{why}")

@@ -169,6 +169,10 @@ fate is counted by type: its commit carried, its commit carrying nothing, or
 removed by bd), changes between two commits, the text of comments on deleted
 issues, issue columns and tables cairn has no place for (named), and the
 source repository it read.
+The database read is the one bd's `metadata.json` names. Events follow the commit graph, not the
+commit dates, which run backwards where a clock was set back. bd 1.1.2 leaves its `config` table,
+where memories live, out of its commits, `bd vc commit` included: if the read says the store has
+uncommitted changes there, `bd sql "CALL DOLT_COMMIT('-a','-m','memories')"` commits them.
 A history with merge commits is refused. `dev/verify-dolt-history.py` checks a
 written file against the Dolt copy: every memory body and every issue text
 value Dolt ever held must be recoverable from the file plus the export.
@@ -503,7 +507,8 @@ for writing about the notation and is not a link.
 A target is an issue reference when it is an issue id in the store; otherwise a
 memory when it is a memory key; otherwise an issue reference when it has the
 shape of an issue id under the store's prefix or one listed under
-`issue_prefixes` in `.cairn/config.json` (or in `CAIRN_ISSUE_PREFIXES`). `cairn check` reports dangling and self links as errors,
+`issue_prefixes` in `.cairn/config.json` (or in `CAIRN_ISSUE_PREFIXES`). `cairn check` reports dangling and self links as errors
+(a `supersedes::` link to a deleted key is what replacing a memory leaves, so it is a note, since 0.8.3),
 explains a link to a deleted key, and flags an issue with more than one parent.
 
 Under cairn these replace bd-memgraph: `remember` does its `evolve` (see the
