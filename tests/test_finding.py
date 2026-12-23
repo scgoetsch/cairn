@@ -44,6 +44,7 @@ class LinkedSearchTest(StoreCase):
                          [("mount-drops", None)])
 
     def test_the_best_match_by_text_stays_first(self):
+        self.conn.close()                                   # Windows will not replace an open file
         hits = [memory(f"hit-{n}", f"zebra {'stripes ' * (n + 1)} [[hub-note]]") for n in range(5)]
         conn, _ = self.build([*hits, memory("hub-note", "one zebra among a great many other words here")])
         plain = searchmod.search(conn, "zebra stripes", kinds=("memory",), linked=False)
@@ -113,3 +114,66 @@ class VerifySurvivesTest(SyncCase):
         self.assertEqual(code, 0, err)
         _, out, _ = self.cli("history", "--memory", "fact", "--json", cwd=self.b)
         self.assertEqual([e["kind"] for e in json.loads(out)], ["memory_set", "memory_verified"])
+
+
+class CloseReminderTest(WritableCase):
+    """0.12.0: closing an issue names the memories that may have been about it."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.a, self.b = self.new("first"), self.new("second")
+        self.w("remember", "--key", "seam", f"The payload is too long and gets cut; tracked in {self.a}.")
+        self.w("remember", "--key", "other", "nothing to do with it")
+        self.age()
+
+    def age(self) -> None:
+        conn = sqlite3.connect(db_path(self.store_dir))
+        conn.execute("UPDATE memories SET updated_at = '2026-01-01T00:00:00Z', "
+                     "created_at = '2026-01-01T00:00:00Z'")
+        conn.commit()
+        conn.close()
+
+    def run_cli(self, *argv: str):
+        code, out, err = self.cli(*argv, "--actor", "x")
+        self.assertEqual(code, 0, err)
+        return out, err
+
+    def test_close_names_the_memory_with_its_words(self):
+        out, err = self.run_cli("close", self.a)
+        self.assertNotIn("seam", out)                       # stdout stays what bd prints
+        self.assertIn("still true", err)
+        self.assertIn(f"seam ({self.a}): ", err)
+        self.assertIn("gets cut; tracked in", err)
+        self.assertLess(err.index("cairn remember --key KEY"), err.index("cairn verify KEY"))
+        self.assertNotIn("other", err)
+
+    def test_update_to_closed_counts_and_other_updates_do_not(self):
+        self.assertNotIn("⌛", self.run_cli("update", self.a, "--priority", "1")[1])
+        self.assertIn("seam", self.run_cli("update", self.a, "--status", "closed")[1])
+
+    def test_silent_when_nothing_names_it_or_the_memory_is_fresh(self):
+        self.assertNotIn("⌛", self.run_cli("close", self.b)[1])
+        self.w("verify", "seam")
+        self.assertNotIn("⌛", self.run_cli("close", self.a)[1])
+
+    def test_a_longer_id_is_not_this_issue(self):
+        self.w("remember", "--key", "child", f"about {self.b}.7 and x{self.b}")
+        self.age()
+        self.assertNotIn("⌛", self.run_cli("close", self.b)[1])
+
+    def test_a_memory_naming_two_closed_issues_is_listed_once_and_json_is_clean(self):
+        self.w("remember", "--key", "both", f"waits for {self.a} and {self.b}")
+        self.age()
+        out, err = self.run_cli("close", self.a, self.b, "--json")
+        self.assertEqual(len(json.loads(out)), 2)
+        self.assertEqual(err.count("both ("), 1)
+
+    def test_a_much_named_issue_is_capped_and_says_so(self):
+        for n in range(8):
+            self.w("remember", "--key", f"note-{n}", f"lesson number {n} {'word' * (n + 1)} from {self.b}",
+                   "--force")
+        self.age()
+        err = self.run_cli("close", self.b)[1]
+        self.assertEqual(err.count("    note-"), 5)
+        self.assertIn("3 more", err)
+        self.assertIn("check --stale", err)

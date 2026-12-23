@@ -654,7 +654,14 @@ taken as the same piece of work. The findings are prompts for review, not
 errors, and leave the exit code alone. `cairn recall` prints the issue findings of its memory on
 stderr, and `cairn verify KEY [--note TEXT]` records that a memory was checked and still holds,
 which settles them until something it names changes again (since 0.11.0; a `memory_verified` event,
-so it travels with the exports). `check` without the flag is unchanged,
+so it travels with the exports). Closing an issue (`close`, or
+`update --status closed`) prints the same findings for that issue on stderr, at most five, with
+the words around the mention (since 0.12.0): the one closing it knows whether they still hold.
+In a trial (2026-12-22, one made-up bug, small numbers) agents that fixed and closed an issue
+corrected or removed the memory it made wrong in 0 of 8 runs without this and 12 of 12 with it;
+where the memory also held a lasting lesson they corrected the wrong half in 7 of 9 and never lost
+the lesson. Keep status out of a memory where you can; "still broken" belongs in the issue, which gets
+closed. `check` without the flag is unchanged,
 since the pre-commit hook runs it. On the workspace store it reported 5
 memories naming closed issues: 3 described as pending work that had since been
 done, 1 arguably stale, 1 a provenance reference that stays true.

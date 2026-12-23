@@ -513,9 +513,12 @@ def cmd_recall(args, start: Path) -> int:
         print(f'No memory with key "{args.key}"')
         return 1
     print(row["value"])
+    flagged = False
     for finding in stalemod.stale_memories(conn, None, args.key)["stale"]:
-        print(f"⌛ {finding['message']}: check that it still holds, then rewrite it or run "
-              f"cairn verify {args.key}", file=sys.stderr)
+        print(f"⌛ {finding['message']}", file=sys.stderr)
+        flagged = True
+    if flagged:
+        print(settle_text(args.key), file=sys.stderr)
     return 0
 
 
@@ -1093,7 +1096,48 @@ def cmd_update(args, start: Path) -> int:
                       force=args.force, clear_notes=args.clear_notes,
                       set_metadata=args.set_metadata or [],
                       unset_metadata=args.unset_metadata or [])
-    return report_issues(args, writer, args.ids, "Updated issue:")
+    code = report_issues(args, writer, args.ids, "Updated issue:")
+    if args.status == "closed":
+        remind_of_memories(writer, args.ids)
+    return code
+
+
+CLOSE_REMINDER_MAX = 5
+
+
+def settle_text(key: str) -> str:
+    """What to do about a memory that may be out of date, the correction first: with only
+    `verify` spelled out, agents ran it on memories that were wrong (trial, 2026-12-22)."""
+    return (f"  Out of date: cairn remember --key {key} 'corrected text'   (or cairn forget {key})\n"
+            f"  Still true exactly as written: cairn verify {key}")
+
+
+def remind_of_memories(writer: Writer, closed: Sequence[str]) -> None:
+    """On stderr, the memories that name an issue just closed and were not written or verified
+    around now. The one closing it knows whether they still hold; whoever recalls them later
+    does not. The same findings as `check --stale`, at the moment they arise."""
+    conn, bodies = writer.conn, {}
+    for issue_id in closed:                # cheap first: most closes have no memory to name
+        bodies.update((r["key"], r["value"]) for r in conn.execute(
+            "SELECT key, value FROM memories WHERE instr(value, ?)", (issue_id,)))
+    if not bodies:
+        return
+    named: Dict[str, List[str]] = {}
+    for finding in stalemod.stale_memories(conn, None)["stale"]:
+        if finding["target"] in closed:
+            named.setdefault(finding["key"], []).append(finding["target"])
+    if not named:
+        return
+    print("⌛ Memories that name what you closed. Is each still true now?", file=sys.stderr)
+    for key in list(named)[:CLOSE_REMINDER_MAX]:
+        body = " ".join(bodies[key].split())
+        at = body.find(named[key][0])
+        lo, hi = max(0, at - 90), at + len(named[key][0]) + 50
+        text = ("…" if lo else "") + body[lo:hi].strip() + ("…" if hi < len(body) else "")
+        print(f"    {key} ({', '.join(named[key])}): {text}", file=sys.stderr)
+    if len(named) > CLOSE_REMINDER_MAX:
+        print(f"    and {len(named) - CLOSE_REMINDER_MAX} more: cairn check --stale", file=sys.stderr)
+    print(settle_text("KEY"), file=sys.stderr)
 
 
 def cmd_close(args, start: Path) -> int:
@@ -1109,6 +1153,7 @@ def cmd_close(args, start: Path) -> int:
         newly = [i for i in snap.ready(now=timeutil.now_iso()) if i not in before]
         for issue_id in newly:
             print(f"  now ready: {issue_line(snap, issue_id)}")
+    remind_of_memories(writer, closed)
     return code
 
 
