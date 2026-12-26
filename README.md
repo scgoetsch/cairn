@@ -239,8 +239,9 @@ followed 1.1.2. Pinned in `tests/test_writer.py` (`Bd14Test`). What changed for 
 
 - `update --assignee` over an issue in progress under another actor, and `close` of one, are
   refused (exit 1) without `--force`. An issue merely assigned is not protected.
-- Since 0.12.1 `update --status`, `--defer`, `defer` and `reopen` refuse such an issue too, which
-  up to 0.12.0 released the claim unasked (bd not measured), and `update --claim --force` takes it over.
+- Since 0.12.1 a change of status by `update --status`, `update --defer`, `defer` or `reopen` is
+  refused there too; up to 0.12.0 it released the claim unasked (bd not measured). `update --claim
+  --force` takes the issue over.
 - `close` of a parent with an open child is refused without `--force`.
 - `update --notes` over different existing notes is refused without `--force`; `--notes ""` is
   refused, `--clear-notes` clears. `--notes` with `--append-notes` is refused.

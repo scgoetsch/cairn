@@ -36,6 +36,21 @@ class MatchTest(unittest.TestCase):
                         "echo do git add -A", "echo '# x\ngit add -A'"):
             self.assertFalse(self.hit(cue, running=command), command)
 
+    def test_quotes_comments_and_heredocs_do_not_hide_each_other(self):
+        cue = "when-running::`git add -A`"
+        for command in ('echo "<<EOF"\ngit add -A\nEOF\necho done', "# see <<EOF\ngit add -A",
+                        "cat <<-E\n\tx\n\tE\ngit add -A", "cat <<A <<B\na\nA\nb\nB\ngit add -A",
+                        "echo $((1<<x))\ngit add -A", "cat <<\\E\nit's\nE\ngit add -A",
+                        "git commit -m \"$(cat <<'EOF'\ndon't \"quote\"\nEOF\n)\" && git add -A",
+                        "/usr/bin/sudo -u root git add -A", "/usr/bin/env X=1 git add -A"):
+            self.assertTrue(self.hit(cue, running=command), command)
+        for command in ("cat <<'END-HERE'\ngit add -A\nEND-HERE\necho ok",
+                        "cat <<EOF\nbody\n EOF\ngit add -A\nEOF", "cat <<A <<B\na\nA\ngit add -A\nB\n:",
+                        "cat <<'A B'\ngit add -A\nA B", "cat <<E\ngit add -A",
+                        "git commit -m \"$(cat <<'EOF'\ndon't\ngit add -A\nEOF\n)\"",
+                        "sudo --prompt 'git add -A' true"):
+            self.assertFalse(self.hit(cue, running=command), command)
+
     def test_prose_about_a_command_is_not_running_it(self):
         cue = "when-running::`git add -A`"
         for command in ('git commit -m "never git add -A; use paths"', "echo 'x; git add -A'",

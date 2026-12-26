@@ -336,6 +336,9 @@ class Bd14Test(WritableCase):
             self.assertEqual(code, 0)
             self.assertIn("no issue here has type 'tsk' (types in use: task)", err)
             self.assertEqual(self.cli(verb, "--type", "task")[2], "")
+        code, _, err = self.cli("ready", "--claim", "--type", "tsk", "--actor", "A")
+        self.assertEqual(code, 1)
+        self.assertIn("no issue here has type 'tsk'", err)
 
     def refused_read(self, *argv):
         code, out, err = self.cli(*argv)

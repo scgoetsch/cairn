@@ -25,15 +25,17 @@ from typing import Dict, List, Mapping, Tuple
 
 CUE_RE = re.compile(r"\bwhen-([a-z]+)::`([^`\n]+)`")
 KINDS = ("running", "editing")
-_HEREDOC = re.compile(r"(?<!<)<<-?(?!<)\s*(['\"]?)([A-Za-z_]\w*)\1([^\n]*)\n.*?(?:^[ \t]*\2[ \t]*$|\Z)",
-                      re.DOTALL | re.MULTILINE)
+# `<<WORD` or `<<-WORD`; any part of WORD may be quoted.
+_HEREDOC = re.compile(r"""<<(-?)[ \t]*((?:[^\s;&|<>()'"\\]|\\.|'[^'\n]*'|"[^"\n]*")+)""")
 _ASSIGN = re.compile(r"[A-Za-z_]\w*=")
 _WRAPPERS = {"sudo", "env", "nohup", "time", "command", "exec", "timeout"}
 _KEYWORDS = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}
 # Wrapper options whose value is the next word.
-_VALUED = {"sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t", "--user", "--group"},
+_VALUED = {"sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t",
+                    "--user", "--group", "--host", "--prompt", "--close-from", "--chdir", "--chroot",
+                    "--command-timeout", "--other-user", "--role", "--type"},
            "env": {"-u", "-C", "--unset", "--chdir"}, "timeout": {"-k", "-s", "--kill-after", "--signal"},
-           "exec": {"-a"}, "time": {"-f", "-o"}}
+           "exec": {"-a"}, "time": {"-f", "-o", "--format", "--output"}}
 
 
 def cues_in(body: str) -> List[Tuple[str, str]]:
@@ -50,34 +52,77 @@ def problem(kind: str, pattern: str) -> str:
     return ""
 
 
-def _uncommented(text: str) -> str:
-    """The text without its shell comments: `#` where a word would start, outside quotes. An
-    apostrophe in one would otherwise read as an open quote and hide every command."""
-    out, quote, i = [], "", 0
+def _bare(text: str) -> str:
+    """The text without its comments and here-document bodies. One pass, because each hides the
+    others: a `#` or `<<` in quotes is text, and an apostrophe in a comment or a here-document
+    opens no quote. `$(` inside double quotes is a command again, up to its `)`."""
+    out: List[str] = []
+    where = [""]                        # innermost last: "" or "(" for commands, or the open quote
+    pending: List[Tuple[str, bool]] = []                # here-documents begun on this line
+    i = 0
     while i < len(text):
-        c = text[i]
-        if c == "\\" and quote != "'":
-            out.append(text[i:i + 2])
-            i += 2
-            continue
-        if quote:
-            quote = "" if c == quote else quote
+        c, state = text[i], where[-1]
+        step = 1
+        if state == "'":
+            if c == "'":
+                where.pop()
+        elif c == "\\":
+            step = 2
+        elif text.startswith("$((", i) and "))" in text[i:]:
+            step = text.index("))", i) + 2 - i          # arithmetic: its << is a shift
+        elif text.startswith("$(", i):
+            where.append("(")
+            step = 2
+        elif state == '"':
+            if c == '"':
+                where.pop()
         elif c in "'\"":
-            quote = c
+            where.append(c)
+        elif c == "(":
+            where.append("(")
+        elif c == ")":
+            if state == "(":
+                where.pop()
         elif c == "#" and (i == 0 or text[i - 1] in " \t\n;&|()"):
             end = text.find("\n", i)
             i = len(text) if end < 0 else end
             continue
-        out.append(c)
-        i += 1
+        elif text.startswith("<<<", i):
+            step = 3
+        elif text.startswith("<<", i):
+            found = _HEREDOC.match(text, i)
+            if found:
+                word = re.sub(r"\\(.)|['\"]", r"\1", found.group(2))
+                pending.append((word, bool(found.group(1))))
+                i = found.end()                         # like its body, not part of the command
+                continue
+            step = 2
+        elif c == "\n" and pending:
+            out.append(c)
+            i = _after_heredocs(text, i + 1, pending)
+            pending = []
+            continue
+        out.append(text[i:i + step])
+        i += step
     return "".join(out)
+
+
+def _after_heredocs(text: str, at: int, pending: List[Tuple[str, bool]]) -> int:
+    """Where the commands go on: after the line that is exactly each word (`<<-`: tabs before it
+    allowed), in turn, or at the end of the text when one never comes, as in the shell."""
+    for word, dash in pending:
+        while at < len(text):
+            end = text.find("\n", at)
+            line, at = (text[at:], len(text)) if end < 0 else (text[at:end], end + 1)
+            if (line.lstrip("\t") if dash else line) == word:
+                break
+    return at
 
 
 def simple_commands(line: str) -> List[str]:
     """The simple commands of a shell line, words joined by one space. A line the shell would
     refuse (an open quote) has none."""
-    line = _HEREDOC.sub(lambda m: m.group(3) + "\n", line).replace("\\\n", " ")
-    line = _uncommented(line)
+    line = _bare(line).replace("\\\n", " ")
     lexer = shlex.shlex(line.replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -93,8 +138,9 @@ def simple_commands(line: str) -> List[str]:
             found[-1].append(word)
     out = []
     for command in found:
-        while command and (_ASSIGN.match(command[0]) or command[0] in _WRAPPERS | _KEYWORDS):
-            wrapper = command.pop(0)
+        while command and (_ASSIGN.match(command[0]) or command[0] in _KEYWORDS
+                           or command[0].rsplit("/", 1)[-1] in _WRAPPERS):
+            wrapper = command.pop(0).rsplit("/", 1)[-1]
             while wrapper in _WRAPPERS and command and command[0].startswith("-"):
                 option = command.pop(0)
                 if option in _VALUED.get(wrapper, ()) and command:

@@ -178,6 +178,7 @@ def cmd_ready(args, start: Path) -> int:
             issue_type=args.type, parent=args.parent, assignee=args.assignee,
             unassigned=args.unassigned)
         if claimed is None:
+            note_unused_type(Snapshot(writer.conn), args.type)
             if args.json:
                 emit_json([])
             else:
