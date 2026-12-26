@@ -336,12 +336,10 @@ class RefusedMergeTest(MergeCase):
     def test_no_git_operation(self):
         code, _, err = self.merge(self.b)
         self.assertEqual(code, 2)
-        self.assertIn("no git merge, rebase or cherry-pick", err)
+        self.assertIn("no git merge or rebase", err)
 
 
-class ReviewedCasesTest(MergeCase):
-    """What grok and agy found in the first version (workspace-d3ct.1, 2026-12-26)."""
-
+class Helpers(MergeCase):
     def seed(self, *writes) -> None:
         """More shared history before the clones part."""
         for argv in writes:
@@ -357,6 +355,10 @@ class ReviewedCasesTest(MergeCase):
 
     def titles(self, clone: Path) -> set:
         return {r["title"] for r in json.loads(self.ok(clone, "list", "--all", "--json"))}
+
+
+class ReviewedCasesTest(Helpers):
+    """What grok and agy found in the first version (workspace-d3ct.1, 2026-12-26)."""
 
     def test_first_notes_on_both_sides_are_two_notes(self):
         self.both_wrote(lambda c: self.w(c, "note", self.parent, "from a"),
@@ -482,28 +484,6 @@ class ReviewedCasesTest(MergeCase):
             self.ok(clone, "sync")
             self.assertEqual(self.ok(clone, "export", "--all"), self.ok(c, "export", "--all"))
         self.assertTrue({"from a", "from b", "from c"} <= self.titles(self.a))
-
-    def test_cherry_picks_one_after_the_other(self):
-        self.git(self.b, "checkout", "-q", "-b", "feat")
-        for n in ("f1", "f2", "f3"):
-            self.w(self.b, "create", "--silent", "--title", n, actor="bob")
-            self.commit(self.b, n)
-        self.w(self.a, "create", "--silent", "--title", "from a")
-        self.commit(self.a, "a")
-        self.git(self.a, "fetch", "-q", str(self.b), "feat:feat")
-        for commit in ("feat~2", "feat"):                                # f2 is left out
-            self.assertNotEqual(self.git(self.a, "cherry-pick", commit, check=False).returncode, 0)
-            code, _, err = self.merge(self.a)
-            self.assertEqual(code, 0, err)
-            self.land(self.a)
-        self.assertTrue({"from a", "f1", "f3"} <= self.titles(self.a))
-        self.assertNotIn("f2", self.titles(self.a))
-        # the whole branch later: f1 and f3 are the issues that came by cherry-pick, not twins
-        self.git(self.a, "merge", "-q", "feat", check=False)
-        code, _, err = self.merge(self.a)
-        self.assertEqual(code, 0, err)
-        self.land(self.a)
-        self.assertEqual(len([t for t in self.titles(self.a) if t.startswith("f")]), 4)
 
     def test_the_last_label_and_the_last_link_removed(self):
         self.seed(("update", self.shared, "--add-label", "urgent"), ("dep", "add", self.shared, self.parent))
@@ -726,6 +706,326 @@ class ReviewedCasesTest(MergeCase):
         (self.b / "code.txt").write_text("both")
         self.git(self.b, "add", "code.txt")
         self.finish_and_converge()
+
+
+class NarrowedCasesTest(Helpers):
+    """What the second review found (2026-12-26): refused by name, rather than joined."""
+
+    def refused(self, clone: Path, *extra: str) -> str:
+        db = (clone / ".cairn" / "cairn.db").read_bytes()
+        unmerged = self.git(clone, "ls-files", "-u").stdout
+        code, _, err = self.merge(clone, *extra)
+        self.assertEqual(code, 2, err)
+        self.assertEqual((clone / ".cairn" / "cairn.db").read_bytes(), db)
+        self.assertEqual(self.git(clone, "ls-files", "-u").stdout, unmerged)
+        return err
+
+    def take(self, clone: Path, source: Path, op: str) -> None:
+        self.git(clone, "fetch", "-q", str(source), "+main:refs/remotes/x/main")
+        self.git(clone, op, *(["-q"] if op == "merge" else []), "x/main", check=False)
+
+    def test_a_cherry_pick_is_refused_and_can_go_on_without_the_store_files(self):
+        self.git(self.b, "checkout", "-q", "-b", "feat")
+        self.w(self.b, "create", "--silent", "--title", "f1", actor="bob")
+        (self.b / "code.txt").write_text("f1")
+        self.git(self.b, "add", "code.txt")
+        self.commit(self.b, "f1")
+        self.w(self.a, "create", "--silent", "--title", "from a")
+        self.commit(self.a, "a")
+        self.git(self.a, "fetch", "-q", str(self.b), "feat:feat")
+        self.git(self.a, "cherry-pick", "feat", check=False)
+        err = self.refused(self.a)
+        self.assertIn("a cherry-pick is not joined", err)
+        way = err[err.index("git checkout HEAD"):err.index(", then")].split()[1:]     # as the message says
+        self.git(self.a, *way)
+        self.git(self.a, "-c", "core.editor=true", "cherry-pick", "--continue")
+        self.assertEqual((self.a / "code.txt").read_text(), "f1")
+        self.assertEqual(self.ok(self.a, "sync", "--status").split(":")[0], "equal")
+        self.git(self.a, "merge", "-q", "feat", check=False)              # the branch itself, later
+        self.assertEqual(self.merge(self.a)[0], 0)
+        self.land(self.a)
+        self.assertTrue({"from a", "f1"} <= self.titles(self.a))
+
+    def test_writes_that_came_by_a_cherry_pick_and_again_by_a_merge(self):
+        self.git(self.a, "checkout", "-q", "-b", "feat")
+        iid = self.w(self.a, "create", "--silent", "--title", "X")
+        self.w(self.a, "note", iid, "note 1")
+        self.commit(self.a, "f1")
+        self.git(self.b, "commit", "-q", "--allow-empty", "-m", "b")
+        self.git(self.b, "fetch", "-q", str(self.a), "feat:feat")
+        self.git(self.b, "cherry-pick", "feat")                           # git needs no help here
+        self.ok(self.b, "sync")
+        self.w(self.b, "note", iid, "note 2", actor="bob")
+        self.commit(self.b, "b2")
+        self.w(self.a, "create", "--silent", "--title", "f2")
+        self.commit(self.a, "f2")
+        self.git(self.b, "fetch", "-q", str(self.a), "feat:feat")
+        for op in ("merge", "rebase"):
+            self.git(self.b, op, "feat", check=False)
+            self.assertIn("are on both sides but not in their merge base", self.refused(self.b), op)
+            self.git(self.b, op, "--abort")
+        self.assertEqual(self.ok(self.b, "sync", "--status").split(":")[0], "equal")
+
+    def opposed(self, op: str) -> None:
+        self.both_wrote(lambda c: self.w(c, "update", self.shared, "--title", "vA"),
+                        lambda c: self.w(c, "update", self.shared, "--title", "vB", actor="bob"))
+        self.take(self.a, self.b, op)
+        self.assertEqual(self.merge(self.a, "--keep", "mine")[0], 0)
+        self.land(self.a)
+        self.join("--keep", "mine", rebase=op == "rebase")
+        self.assertEqual([self.show(c, self.shared)["title"] for c in (self.a, self.b)], ["vA", "vB"])
+
+    def test_opposite_keeps_by_merge_then_one_more_write(self):
+        self.opposed("merge")
+        self.w(self.b, "create", "--silent", "--title", "next", actor="bob")
+        self.commit(self.b, "b2")
+        self.take(self.a, self.b, "rebase")                               # git drops a's merge commit
+        self.assertEqual(self.under_way(self.a), "")
+        code, _, err = self.cli("sync", cwd=self.a)
+        self.assertEqual(code, 2)
+        self.assertIn("the histories part", err)
+        self.assertEqual(self.show(self.a, self.shared)["title"], "vA")
+
+    def test_opposite_keeps_by_rebase(self):
+        self.opposed("rebase")
+        for op in ("rebase", "merge"):
+            self.take(self.a, self.b, op)
+            self.assertIn("are on both sides but not in their merge base", self.refused(self.a), op)
+            self.git(self.a, op, "--abort")
+
+    def test_what_keep_decided_is_in_the_history(self):
+        self.both_wrote(lambda c: self.w(c, "update", self.shared, "--title", "vA"),
+                        lambda c: self.w(c, "update", self.shared, "--title", "vB", actor="bob"))
+        self.join("--keep", "other", "--actor", "carol")
+        event = json.loads(self.ok(self.b, "history", self.shared, "--json"))[-1]
+        self.assertEqual((event["kind"], event["actor"], event["data"]),
+                         ("merge_kept", "carol", {"fields": ["title"], "side": "other", "values": {"title": "vA"}}))
+        self.finish_and_converge()
+
+    def test_an_assignment_against_a_claim(self):
+        self.seed(("update", self.shared, "--assignee", "alice"))
+        self.both_wrote(lambda c: self.w(c, "update", self.shared, "--assignee", "bob", "--force"),
+                        lambda c: self.w(c, "update", self.shared, "--claim"))
+        self.pull(self.b)
+        self.assertIn("assignee bob", self.refused(self.b))
+        self.assertEqual(self.merge(self.b, "--keep", "other")[0], 0)
+        self.land(self.b)
+        s = self.show(self.b, self.shared)
+        self.assertEqual((s["status"], s["assignee"], s.get("started_at")), ("open", "bob", None))
+        self.finish_and_converge()
+
+    def test_a_claim_against_a_new_title_joins(self):
+        self.both_wrote(lambda c: self.w(c, "update", self.shared, "--title", "renamed"),
+                        lambda c: self.w(c, "update", self.shared, "--claim", actor="bob"))
+        self.join()
+        s = self.show(self.b, self.shared)
+        self.assertEqual((s["title"], s["status"], s["assignee"]), ("renamed", "in_progress", "bob"))
+        self.finish_and_converge()
+
+    def test_one_body_written_on_both_sides_has_the_later_time(self):
+        def at(when):
+            def write(c):
+                self.w(c, "remember", "--key", "same", "one body on both sides")
+                conn = sqlite3.connect(c / ".cairn" / "cairn.db")
+                conn.execute("DROP TRIGGER IF EXISTS events_no_update")
+                conn.execute("UPDATE events SET created_at = ? WHERE memory_key = 'same'", (when,))
+                conn.execute("UPDATE memories SET updated_at = ?, created_at = ? WHERE key = 'same'", (when, when))
+                conn.commit()
+                conn.close()
+            return write
+        self.both_wrote(at("2026-12-01T00:00:00Z"), at("2026-12-02T00:00:00Z"))    # b, the later, is HEAD
+        self.join()
+        conn = sqlite3.connect(self.b / ".cairn" / "cairn.db")
+        got = conn.execute("SELECT updated_at FROM memories WHERE key = 'same'").fetchone()[0]
+        conn.close()
+        self.assertEqual(got, "2026-12-02T00:00:00Z")
+        self.finish_and_converge()
+
+    def test_different_links_added_on_both_sides_keep_the_stores_order(self):
+        more = [self.w(self.a, "create", "--silent", "--title", f"t{n}") for n in range(6)]
+        self.seed()
+        self.both_wrote(lambda c: [self.w(c, "dep", "add", self.shared, t) for t in more[:3]],
+                        lambda c: [self.w(c, "dep", "add", self.shared, t, actor="bob") for t in more[3:]])
+        self.assertNotIn("dependency order", self.join())
+        self.assertEqual(len(self.show(self.b, self.shared)["dependencies"]), 6)
+        self.finish_and_converge()
+
+    def test_every_conflict_is_named_at_once(self):
+        other = self.w(self.a, "create", "--silent", "--title", "other")
+        self.seed()
+        self.both_wrote(lambda c: (self.w(c, "update", self.shared, "--title", "vA"),
+                                   self.w(c, "delete", other, "--force")),
+                        lambda c: (self.w(c, "update", self.shared, "--title", "vB", actor="bob"),
+                                   self.w(c, "dep", "add", self.shared, other, actor="bob")))
+        self.pull(self.b)
+        err = self.refused(self.b)
+        self.assertIn("title:", err)
+        self.assertIn(f"link to {other}", err)
+
+    def test_a_skipped_commit_with_store_writes(self):
+        def on_b(c):
+            self.w(c, "create", "--silent", "--title", "skipped", actor="bob")
+            self.commit(c, "b1")
+            self.w(c, "create", "--silent", "--title", "kept", actor="bob")
+        self.both_wrote(lambda c: self.w(c, "create", "--silent", "--title", "from a"), on_b)
+        self.pull(self.b, rebase=True)
+        self.git(self.b, "rebase", "--skip", check=False)
+        self.assertEqual(self.under_way(self.b), "rebase")
+        self.assertIn("leaves out commit", self.refused(self.b))
+
+    def test_a_commented_out_pick_without_a_space(self):
+        def on_b(c):
+            self.w(c, "create", "--silent", "--title", "dropped", actor="bob")
+            self.commit(c, "b1")
+            self.w(c, "create", "--silent", "--title", "kept", actor="bob")
+        self.both_wrote(lambda c: self.w(c, "create", "--silent", "--title", "from a"), on_b)
+        self.git(self.b, "-c", "sequence.editor=sed -i 1s/^pick/#pick/", "rebase", "-i", "origin/main", check=False)
+        self.assertIn("leaves out commit", self.refused(self.b))
+
+    def test_a_merge_after_a_rebase_is_not_taken_for_one(self):
+        self.one_each()
+        self.join(rebase=True)
+        self.finish_and_converge()
+        self.one_each()
+        self.git(self.b, "update-ref", "REBASE_HEAD", "HEAD")              # as git leaves it
+        self.assertIn("no git merge or rebase", self.refused(self.b))
+        self.assertIn("Merged (merge", self.join())
+        self.finish_and_converge()
+
+    def test_the_apply_backend(self):
+        self.one_each()
+        self.git(self.b, "rebase", "--apply", "origin/main", check=False)
+        self.assertEqual(self.under_way(self.b), "rebase")
+        self.assertIn("rebase without --apply", self.refused(self.b))
+
+    def test_staged_in_a_worktree_says_nothing_about_the_other_checkouts_index(self):
+        wt = self.workspace / "wt"
+        self.git(self.b, "worktree", "add", "-q", "-b", "side", str(wt))
+        (wt / ".cairn" / "redirect").write_text(str(self.b / ".cairn"))
+        self.one_each()
+        self.pull(self.b)
+        self.assertEqual(self.merge(self.b)[0], 0)
+        self.assertEqual(self.cli("merge", "--staged", cwd=self.b)[0], 0)
+        self.assertEqual(self.cli("merge", "--staged", cwd=wt)[0], 1)
+
+
+class GitHooksTest(Helpers):
+    """Ordinary pulls through the hooks beads-agent-pipeline installs, cut down to what they ask
+    cairn: a pre-commit that blocks files the store does not account for, and `cairn sync` after a
+    checkout, a merge and a rebase."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        hooks = self.workspace / "hooks"
+        hooks.mkdir()
+        run = f'PATH="{Path(__file__).resolve().parent.parent / "bin"}:$PATH"; export PATH\n'
+        for name, body in (("pre-commit", 'cairn merge --staged 2>/dev/null && exit 0\n'
+                                          'case $(cairn sync --status) in equal*) exit 0;; esac\nexit 1\n'),
+                           ("post-checkout", "cairn sync >&2 || :\n"), ("post-merge", "cairn sync >&2 || :\n"),
+                           ("post-rewrite", 'if [ "$1" = rebase ]; then cairn sync >&2 || :; fi\n')):
+            (hooks / name).write_text("#!/bin/sh\n" + run + body)
+            (hooks / name).chmod(0o755)
+        for c in (self.a, self.b):
+            self.git(c, "config", "core.hooksPath", str(hooks))
+
+    def code(self, clone: Path, text: str) -> None:
+        (clone / "code.txt").write_text(text)
+        self.git(clone, "add", "code.txt")
+
+    def a_writes_b_only_codes(self, conflict: bool = True) -> None:
+        self.round = getattr(self, "round", 0) + 1
+        def on_a(c):
+            self.w(c, "create", "--silent", "--title", "from a")
+            if conflict:
+                self.code(c, f"a{self.round}")
+        self.both_wrote(on_a, lambda c: self.code(c, f"b{self.round}"))
+
+    def state(self, clone: Path) -> str:
+        return self.cli("sync", "--status", cwd=clone)[1].split(":")[0]
+
+    def test_a_code_conflict_in_a_pull_that_brings_store_writes(self):
+        for op in ("merge", "rebase", "cherry-pick"):
+            with self.subTest(op=op):
+                self.a_writes_b_only_codes()
+                self.git(self.b, op, "origin/main", check=False)
+                self.assertEqual((self.under_way(self.b), self.state(self.b)), (op, "behind"))
+                self.assertEqual(self.cli("sync", cwd=self.b)[0], 2)
+                self.code(self.b, f"both {op}")
+                p = self.git(self.b, "-c", "core.editor=true", op, "--continue", check=False)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.ok(self.b, "sync")
+                self.assertIn("from a", self.titles(self.b))
+                self.git(self.b, "push", "-q", "-f", "origin", "main")
+                self.git(self.a, "fetch", "-q")
+                self.git(self.a, "reset", "-q", "--hard", "origin/main")
+                self.ok(self.a, "sync")
+
+    def test_aborting_that_pull_leaves_the_store_as_it_was(self):
+        self.a_writes_b_only_codes()
+        db = (self.b / ".cairn" / "cairn.db").read_bytes()
+        for op in ("merge", "rebase", "cherry-pick"):
+            with self.subTest(op=op):
+                self.git(self.b, op, "origin/main", check=False)
+                self.assertEqual(self.under_way(self.b), op)
+                self.git(self.b, op, "--abort")
+                self.assertEqual((self.b / ".cairn" / "cairn.db").read_bytes(), db)
+                self.assertEqual(self.state(self.b), "equal")
+
+    def test_aborting_a_pick_of_several_commits(self):
+        self.a_writes_b_only_codes(conflict=False)
+        self.code(self.a, "a")
+        self.commit(self.a, "a2")
+        self.git(self.b, "fetch", "-q", str(self.a), "main:x")
+        self.git(self.b, "cherry-pick", "main..x", check=False)            # the first lands, the second stops
+        self.assertEqual((self.under_way(self.b), self.state(self.b)), ("cherry-pick", "behind"))
+        self.assertEqual(self.cli("sync", cwd=self.b)[0], 2)
+        self.git(self.b, "cherry-pick", "--abort")
+        self.assertEqual(self.state(self.b), "equal")
+
+    def test_a_pull_without_conflicts_syncs_by_itself(self):
+        for rebase in ("--rebase", "--no-rebase"):
+            with self.subTest(rebase=rebase):
+                self.a_writes_b_only_codes(conflict=False)
+                self.git(self.b, "pull", "-q", rebase, "origin", "main")
+                self.assertEqual(self.state(self.b), "equal")
+                self.git(self.b, "push", "-q", "origin", "main")
+                self.git(self.a, "pull", "-q", "origin", "main")
+
+    def test_both_wrote_and_later_commits_of_the_rebase_carry_code(self):
+        def on_b(c):
+            self.w(c, "create", "--silent", "--title", "from b", actor="bob")
+            self.commit(c, "b1")
+            self.code(c, "b2")
+            self.git(c, "commit", "-q", "-m", "b2")
+            self.w(c, "create", "--silent", "--title", "b third", actor="bob")
+        self.both_wrote(lambda c: (self.w(c, "create", "--silent", "--title", "from a"), self.code(c, "a")), on_b)
+        self.pull(self.b, rebase=True)
+        self.assertEqual(self.merge(self.b)[0], 0)
+        for _ in range(4):
+            if not self.under_way(self.b):
+                break
+            if self.git(self.b, "-c", "core.editor=true", "rebase", "--continue", check=False).returncode:
+                if "code.txt" in self.git(self.b, "ls-files", "-u").stdout:
+                    self.code(self.b, "both")
+                    self.git(self.b, "commit", "-q", "-m", "by hand")      # the hook runs here
+                else:
+                    self.assertEqual(self.merge(self.b)[0], 0)
+        self.assertEqual((self.under_way(self.b), self.state(self.b)), ("", "equal"))   # post-rewrite synced
+        self.assertTrue({"from a", "from b", "b third"} <= self.titles(self.b))
+        self.assertEqual((self.b / "code.txt").read_text(), "both")
+
+    def test_a_merge_that_would_drop_the_other_sides_writes_is_not_accounted_for(self):
+        self.a_writes_b_only_codes()
+        self.git(self.b, "merge", "origin/main", check=False)
+        self.code(self.b, "both")
+        self.git(self.b, "checkout", "HEAD", "--", ".cairn")
+        self.assertEqual(self.cli("merge", "--staged", cwd=self.b)[0], 1)
+
+    def test_unexported_writes_are_not_accounted_for(self):
+        self.a_writes_b_only_codes()
+        self.w(self.b, "create", "--silent", "--title", "not exported", actor="bob")
+        self.git(self.b, "merge", "origin/main", check=False)
+        self.assertEqual(self.cli("merge", "--staged", cwd=self.b)[0], 1)
 
 
 class SyncGuardTest(MergeCase):

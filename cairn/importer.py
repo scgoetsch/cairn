@@ -474,6 +474,7 @@ def replay_memory_events(conn: sqlite3.Connection, ledger: Mapping[str, Any],
             history.setdefault(row["memory_key"], []).append(
                 (row["kind"], row["created_at"], json.loads(row["data"])))
     seen: Set[str] = set(history)
+    floor = timeutil.parse("0001-01-01T00:00:00Z")
     hashes = {r[0]: r[1] for r in conn.execute("SELECT key, body_hash FROM memories")}
     stones: List[Tuple[str, Optional[str], str]] = []
     warnings: List[str] = []
@@ -486,7 +487,8 @@ def replay_memory_events(conn: sqlite3.Connection, ledger: Mapping[str, Any],
         deletes = [i for i, (kind, _, _) in enumerate(rows) if kind == "memory_deleted"]
         if key in live_keys:
             wrote = [i for i in changes if rows[i][2].get("new_hash") == hashes.get(key)]
-            last = (wrote or changes or [len(rows) - 1])[-1]
+            # Both clones may have written that body: the later one, wherever its line landed.
+            last = max(wrote, key=lambda i: (timeutil.parse(rows[i][1]) or floor, i)) if wrote else (changes or [len(rows) - 1])[-1]
             started, updated = _life_start(rows[:last + 1]), rows[last][1] if changes else None
             if started or updated:
                 stamps[key] = (started, updated)

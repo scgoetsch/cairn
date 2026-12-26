@@ -928,20 +928,25 @@ def cmd_sync(args, start: Path) -> int:
 
 def cmd_merge(args, start: Path) -> int:
     store = store_dir_or_fail(start)
+    shared = not os.environ.get("CAIRN_DIR") and store != nearest_store_dir(start)
     if args.staged:
-        ok = mergemod.staged_by_merge(store)
+        # A worktree on another checkout's store: that checkout's index says nothing about this one.
+        ok = not shared and mergemod.staged_by_merge(store)
         if args.json:
             emit_json({"staged": ok})
         elif not ok:
-            print(f"{PROG}: the staged store files are not what `cairn merge` staged for a git "
-                  "operation under way here", file=sys.stderr)
+            print(f"{PROG}: the staged store files are not ones a git operation under way here "
+                  "accounts for: compare them with the store", file=sys.stderr)
         return 0 if ok else 1
-    if not os.environ.get("CAIRN_DIR") and store != nearest_store_dir(start):
-        raise Refused(f"this worktree shares the store at {store}, which already holds both sides' "
-                      "writes: regenerate the files from it (tools/refresh-beads-exports.sh) instead")
+    if shared:
+        raise Refused(f"this worktree shares the store at {store}: merge another clone's writes in that "
+                      "checkout, not here (abort this, merge there, then merge that branch here). When "
+                      "both branches' writes were made on this machine, the store has them already: "
+                      "regenerate the files from it (tools/refresh-beads-exports.sh)")
     try:
         result = mergemod.run_merge(store, keep=args.keep, dry_run=args.dry_run,
-                                    hot_path=store.parent / ".claude" / "memory-hot.txt")
+                                    hot_path=store.parent / ".claude" / "memory-hot.txt",
+                                    actor=resolve_actor(args, start))
     except mergemod.MergeRefused as exc:
         if args.json:
             emit_json({"merged": False, "error": str(exc),
@@ -975,6 +980,9 @@ def cmd_merge(args, start: Path) -> int:
     if result.applied:
         print(f"The four store files are written and staged. Finish with git {result.operation} "
               "--continue, then run `cairn sync`: the store itself is unchanged until then.")
+        if result.operation == "rebase":
+            print("They hold the store writes of the whole branch: `git rebase --skip` of a later "
+                  "commit does not take its writes out.")
     return 0
 
 
@@ -1836,10 +1844,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--keep", choices=("mine", "other"),
                    help="settle contested plain issue fields (and the status group) with this "
                         "side's value; never id collisions, deletes, memory bodies or notes")
+    p.add_argument("--actor", help="who settles with --keep (default: $BEADS_ACTOR)")
     p.add_argument("--dry-run", action="store_true", help="check and report; write nothing")
     p.add_argument("--staged", action="store_true",
-                   help="only ask whether the staged store files are the ones `cairn merge` staged "
-                        "for the git operation under way (exit 0) or not (1); for a pre-commit hook")
+                   help="only ask whether the git operation under way accounts for the staged store "
+                        "files, so that the store may follow after the commit (exit 0) or not (1); for a pre-commit hook")
     p.set_defaults(func=cmd_merge)
 
     p = writer_parser("verify", "record that a memory was checked and still holds")

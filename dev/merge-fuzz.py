@@ -110,7 +110,8 @@ def random_writes(rng, clone, actor, targets, parents, keys):
 
 
 DERIVED = ("dependency_count", "dependent_count", "comment_count")
-GROUP = ("status", "closed_at", "close_reason", "defer_until")
+GROUP = ("status", "closed_at", "close_reason", "defer_until", "assignee", "started_at")
+KEEPABLE = ("group", "title", "priority")
 
 
 def snapshot(clone):
@@ -135,8 +136,9 @@ def flat(row):
     return out
 
 
-def predict(base, ours, theirs):
-    """(contested, issues, memories): `ours` is git's HEAD side, whose notes come first."""
+def predict(base, ours, theirs, keep_ours=None):
+    """(contested, issues, memories): `ours` is git's HEAD side, whose notes come first. keep_ours:
+    None, or which side `--keep` takes for the plain fields."""
     (bi, bm), (hi, hm), (oi, om) = base, ours, theirs
     contested, issues, mems = [], {}, {}
     for iid in bi.keys() | hi.keys() | oi.keys():
@@ -166,6 +168,8 @@ def predict(base, ours, theirs):
                 row[k] = vo
             elif k == "notes" and all(v and (not vb or v.startswith(vb + "\n")) for v in (vh, vo)):
                 row[k] = vh + (vo[len(vb):] if vb else "\n" + vo)
+            elif keep_ours is not None and k in KEEPABLE:
+                row[k] = vh if keep_ours else vo
             else:
                 contested.append((k, iid))
         issues[iid] = {k: v for k, v in row.items() if v is not None}
@@ -221,13 +225,16 @@ def one_round(rng, a, b, targets, parents, keys):
     op = rng.choice(["merge", "rebase"])
     pull = ["git", "pull", "-q", "--rebase" if op == "rebase" else "--no-rebase", "origin", "main"]
     # HEAD is b's branch in a merge and a's commit in a rebase
-    contested, issues, mems = predict(base, *((sb, sa) if op == "merge" else (sa, sb)))
+    keep = rng.choice([None, None, "mine", "other"])                 # "mine" is b's branch in both
+    keep_ours = None if keep is None else (keep == "mine") == (op == "merge")
+    contested, issues, mems = predict(base, *((sb, sa) if op == "merge" else (sa, sb)), keep_ours)
+    keeping = ("--keep", keep) if keep else ()
     if run(b, *pull, ok=False).returncode == 0:
         return "git joined them itself (one side wrote nothing)" if sa == base or sb == base else \
             "GIT JOINED TWO WRITERS", False
     db = (b / ".cairn" / "cairn.db").read_bytes()
     unmerged = run(b, "git", "ls-files", "-u").stdout
-    m = cairn(b, "merge", ok=False)
+    m = cairn(b, "merge", *keeping, ok=False)
     said = " | ".join(m.stderr.strip().splitlines())[:600]
     if (b / ".cairn" / "cairn.db").read_bytes() != db:
         return "THE STORE CHANGED BEFORE THE COMMIT", False
@@ -246,7 +253,7 @@ def one_round(rng, a, b, targets, parents, keys):
         if snapshot(b) != sb or not cairn(b, "sync", "--status").stdout.startswith("equal"):
             return "ABORT LEFT SOMETHING", False
         run(b, *pull, ok=False)
-        cairn(b, "merge")
+        cairn(b, "merge", *keeping)
         again = ", after an abort"
     while step(b, op).returncode != 0:
         cairn(b, "merge")
@@ -266,7 +273,7 @@ def one_round(rng, a, b, targets, parents, keys):
             return f"CLONES DIFFER: {argv}", False
     if not had_errors and cairn(b, "check", ok=False).returncode != 0:
         return "CHECK FAILS", False
-    return f"joined as predicted ({op}{again})", True
+    return f"joined as predicted ({op}{again}{', --keep' if keep else ''})", True
 
 
 def trial(rng, source):

@@ -16,18 +16,22 @@ comment id, so no fold of events rebuilds a store. The four tracked files are th
 is a three-way merge of those files, with git's merge base as the ancestor, and a union of the two
 event logs:
 
-  sides     "mine" is the branch being worked on: HEAD in a merge or a cherry-pick, the branch being
-            replayed in a rebase (its whole tip at the first step that conflicts, so the first
-            commit takes the branch's store history and later store-only commits become empty).
-            "Other" is what it meets. The base is their merge base; for a cherry-pick, the picked
-            commit's parent, as git itself does.
-  events    HEAD's lines byte for byte, then the other commit's lines that neither HEAD nor the
-            base has. Every line of the base must still be in both sides, byte for byte.
+  sides     "mine" is the branch being worked on: HEAD in a merge, the branch being replayed in a
+            rebase (its whole tip at the first step that conflicts, so the first commit takes the
+            branch's store history and later store-only commits become empty). "Other" is what it
+            meets. The base is their one merge base.
+  events    HEAD's lines byte for byte, then the other commit's new ones, then one `merge_kept` for
+            each issue --keep settled. Every line of the base must still be in both sides, byte for
+            byte, and no other line may be in both: a write that reached both sides by different
+            commits (a cherry-pick, a branch rebased after it was shared) has no ancestor to merge
+            from, and is refused.
   issues    a field only one side changed: that side's. Both to one value: that value.
             notes both appended: base, HEAD's tail, the other's tail; the first notes of an issue
             written on both sides are two notes, HEAD's first, as `cairn note` joins them. labels,
             dependencies, comments: three-way sets. updated_at: the later. status, closed_at,
-            close_reason and defer_until move as one group. Anything else both changed: a conflict.
+            close_reason, defer_until, assignee and started_at move as one group, so a claim is
+            never spliced with a close, a defer or an assignment. Anything else both changed: a
+            conflict.
   presence  created on one side: kept. Two issues under one id (a child number is certain to
             collide when both added a child to one parent): a conflict. Deleted on one side and
             changed on the other, or linked to from the other: a conflict.
@@ -36,8 +40,9 @@ event logs:
   allocator every id either side issued; each child counter the larger.
 
 A conflict refuses the merge, names every one, and writes nothing. `--keep mine|other` settles
-the contested plain fields (and the status group, with the claim that goes with it) of issues by
-taking one side's value; it never settles an id collision, a delete against an edit, a memory body,
+the contested plain fields (and the status group) of issues by taking one side's value, and records
+it as an event: when the other clone settled the same conflict the other way, neither history holds
+the other's, and sync and merge both refuse. It never settles an id collision, a delete against an edit, a memory body,
 or notes one side replaced.
 
 What must hold before a file is written: every event of the store is in the result (no unexported
@@ -53,19 +58,20 @@ import json
 import os
 import subprocess
 import tempfile
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 from . import sync as syncmod
-from .importer import SourceError, build_writable
-from .queries import allocator_seed, check, events_lines, export_lines, go_json
+from . import timeutil
+from .importer import SourceError, build_writable, detect_dep_order
+from .queries import DEFAULT_DEP_ORDER, DEP_ORDERS, allocator_seed, check, events_lines, export_lines, go_json
 from .store import DB_FILENAME, StoreError, db_path, get_meta, load_config, open_db
 
 MISSING = object()
-OPERATIONS = (("MERGE_HEAD", "merge"), ("REBASE_HEAD", "rebase"), ("CHERRY_PICK_HEAD", "cherry-pick"))
-STATUS_GROUP = ("status", "closed_at", "close_reason", "defer_until")
-CLAIM = ("assignee", "started_at")     # follow the status group when --keep settles it
+OPERATIONS = (("REBASE_HEAD", "rebase"), ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"))
+STATUS_GROUP = ("status", "closed_at", "close_reason", "defer_until", "assignee", "started_at")
 RECORD = "cairn-merge.json"            # in the git directory: what this merge staged
 DERIVED = ("dependency_count", "dependent_count", "comment_count")   # cairn counts these itself
 IDENTITY = ("_type", "id", "created_at", "created_by")
@@ -124,11 +130,15 @@ def _git(checkout: Path, *args: str) -> Tuple[int, str]:
 
 def operation(checkout: Path) -> Tuple[str, str]:
     """(what git is doing, the other commit)."""
+    gitdir = git_dir(checkout)
+    rebasing = gitdir is not None and any((gitdir / d).is_dir() for d in ("rebase-merge", "rebase-apply"))
     for ref, name in OPERATIONS:
+        if name == "rebase" and not rebasing:
+            continue                       # git leaves REBASE_HEAD behind when a rebase is over
         rc, out = _git(checkout, "rev-parse", "-q", "--verify", ref)
         if rc == 0:
             return name, out.strip()
-    raise MergeRefused("no git merge, rebase or cherry-pick is under way here: `cairn merge` "
+    raise MergeRefused("no git merge or rebase is under way here: `cairn merge` "
                        "joins two clones' stores while git joins their commits (git pull, then "
                        "`cairn merge` when the store files conflict)")
 
@@ -206,7 +216,7 @@ def _bare_dep(d: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _merge_set(name: str, b: Any, m: Any, o: Any, target: str,
-               conflicts: List[Conflict]) -> Any:
+               conflicts: List[Conflict], dep_order: str = DEFAULT_DEP_ORDER) -> Any:
     """Three-way merge of a list treated as a set (labels: strings; dependencies, comments: dicts
     keyed by spec). Order: mine's, then the other's additions."""
     spec = SETS[name]
@@ -249,6 +259,8 @@ def _merge_set(name: str, b: Any, m: Any, o: Any, target: str,
         result.sort(key=lambda c: (str(c.get("created_at") or ""), str(c.get("id") or "")))
     elif name == "labels":
         result.sort()
+    else:
+        result.sort(key=lambda d: DEP_ORDERS[dep_order](target, str(d.get("depends_on_id"))))
     return result
 
 
@@ -266,13 +278,12 @@ def _later(a: Any, b: Any) -> Any:
 
 def merge_issue(iid: str, b: Optional[Dict[str, Any]], m: Dict[str, Any], o: Dict[str, Any],
                 head_is_mine: bool, keep: Optional[str], conflicts: List[Conflict],
-                kept: List[str]) -> Dict[str, Any]:
-    """Both sides have the issue and both changed it."""
+                kept: Dict[str, List[str]], dep_order: str = DEFAULT_DEP_ORDER) -> Dict[str, Any]:
+    """The base and both sides have the issue, and both changed it."""
     out: Dict[str, Any] = {}
     keys = list(m) + [k for k in o if k not in m]
     if b is not None:
         keys += [k for k in b if k not in keys]
-    follow: Dict[str, Any] = {}        # the claim fields, when --keep settled the status
     group = [(_get(b, s), _get(m, s), _get(o, s)) for s in STATUS_GROUP]
     gb, gm, go = (tuple(x[i] for x in group) for i in range(3))
     if gm == go or go == gb:
@@ -282,9 +293,7 @@ def merge_issue(iid: str, b: Optional[Dict[str, Any]], m: Dict[str, Any], o: Dic
     else:
         pick = gm if keep != "other" else go
         if keep:
-            side = m if keep == "mine" else o
-            follow = {f: _get(side, f) for f in CLAIM}
-            kept.append(f"{iid}: status {_short(pick[0])} from {keep}, with its close, defer and claim fields")
+            kept.setdefault(iid, []).extend(STATUS_GROUP)
         else:
             conflicts.append(Conflict("status", iid, f"status: {_status(gm)} on mine, {_status(go)} "
                                       f"on the other side (from {_status(gb)})", keepable=True))
@@ -295,11 +304,9 @@ def merge_issue(iid: str, b: Optional[Dict[str, Any]], m: Dict[str, Any], o: Dic
         elif k == "updated_at":
             v = _later(mv, ov)
         elif k in SETS:
-            v = _merge_set(k, bv, mv, ov, iid, conflicts)
+            v = _merge_set(k, bv, mv, ov, iid, conflicts, dep_order)
         elif k in STATUS_GROUP:
             v = pick[STATUS_GROUP.index(k)]
-        elif k in follow:
-            v = follow[k]
         elif mv == ov or ov == bv:
             v = mv
         elif mv == bv:
@@ -311,7 +318,7 @@ def merge_issue(iid: str, b: Optional[Dict[str, Any]], m: Dict[str, Any], o: Dic
             v = mv
         elif keep:
             v = mv if keep == "mine" else ov
-            kept.append(f"{iid}: {k} from {keep}")
+            kept.setdefault(iid, []).append(k)
         else:
             conflicts.append(Conflict("field", iid, f"{k}: {_short(mv)} on mine, {_short(ov)} on "
                                       f"the other side (from {_short(bv)})", keepable=True))
@@ -337,8 +344,9 @@ def _merge_notes(iid: str, b: Any, m: Any, o: Any, head_is_mine: bool,
 
 
 def _status(group: Tuple[Any, ...]) -> str:
-    until = group[STATUS_GROUP.index("defer_until")]
-    return _short(group[0]) + ("" if until is MISSING or until is None else f" until {until}")
+    until, who = (group[STATUS_GROUP.index(k)] for k in ("defer_until", "assignee"))
+    return (_short(group[0]) + ("" if until is MISSING or until is None else f" until {until}")
+            + (", no assignee" if who is MISSING or not who else f", assignee {who}"))
 
 
 def _short(v: Any) -> str:
@@ -356,31 +364,23 @@ def _content(row: Dict[str, Any], present: Dict[str, Any]) -> Dict[str, Any]:
     return {**out, **({"dependencies": deps} if deps else {})}
 
 
-def _created(lines: Sequence[str]) -> Dict[str, Set[str]]:
-    """Each issue id's `created` event ids: two of them are two issues under one id."""
-    out: Dict[str, Set[str]] = {}
-    for line in lines:
-        e = json.loads(line)
-        if e.get("kind") == "created":
-            out.setdefault(e.get("issue_id"), set()).add(e["id"])
-    return out
-
-
 def merge_sides(base: Side, mine: Side, other: Side, head_is_mine: bool,
-                keep: Optional[str] = None, picked: bool = False) -> Tuple[Dict[str, Dict[str, Any]], List[str], Dict[str, str],
-                                                     Dict[str, Any], List[str], List[Conflict], List[str]]:
+                keep: Optional[str] = None) -> Tuple[Dict[str, Dict[str, Any]], List[str], Dict[str, str],
+                                                     Dict[str, Any], List[str], List[Conflict], Dict[str, List[str]]]:
     """(issues in output order, ..., memories, allocator, merged event lines, conflicts, kept)."""
     conflicts: List[Conflict] = []
-    kept: List[str] = []
+    kept: Dict[str, List[str]] = {}         # issue id -> the fields --keep settled
+    dep_order = detect_dep_order(list(mine.issues.values()) + list(other.issues.values())) or DEFAULT_DEP_ORDER
     head, tail = (mine, other) if head_is_mine else (other, mine)
 
     # events: HEAD's lines, then the other's that are new. The orders may differ (an earlier merge
     # put each clone's own lines first), so the base is looked for line by line, not as a prefix.
     old = set(base.events)
     for side in (head, tail):
-        if not old <= set(side.events) and not picked:
+        if not old <= set(side.events):
             raise MergeRefused(f"{side.name} ({side.ref[:12]}) lacks events of the merge base: an "
                                "older event line was changed or dropped there")
+    _refuse_shared((set(head.events) & set(tail.events)) - old)
     head_ids = {json.loads(l)["id"]: l for l in head.events}
     extra = []
     for line in tail.events:
@@ -391,12 +391,6 @@ def merge_sides(base: Side, mine: Side, other: Side, head_is_mine: bool,
         elif line not in old:
             extra.append(line)
     events = head.events + extra
-    born_m, born_o = _created(mine.events), _created(other.events)
-
-    def twins(iid: str) -> bool:
-        """The id names two different issues: each side has a creation the other lacks."""
-        bm, bo = born_m.get(iid, set()), born_o.get(iid, set())
-        return bool(bm - bo and bo - bm)
 
     # issues
     ids = list(mine.issues) + [i for i in other.issues if i not in mine.issues]
@@ -404,28 +398,24 @@ def merge_sides(base: Side, mine: Side, other: Side, head_is_mine: bool,
     merged: Dict[str, Dict[str, Any]] = {}
     used_m = set(mine.allocator.get("used_ids") or [])
     used_o = set(other.allocator.get("used_ids") or [])
+    used_b = set(base.allocator.get("used_ids") or [])
     for iid in ids:
         b, m, o = base.issues.get(iid), mine.issues.get(iid), other.issues.get(iid)
         if b is None:
             if m is not None and o is not None:
                 if m == o:
                     merged[iid] = m
-                elif twins(iid) or not born_m.get(iid) or any(_get(m, k) != _get(o, k) for k in IDENTITY):
+                else:
                     conflicts.append(Conflict("id", iid, "created on both sides as different issues "
                                               "(two clones issued the same id)"))
                     merged[iid] = m
-                else:             # one issue that reached both sides, by a cherry-pick
-                    merged[iid] = merge_issue(iid, None, m, o, head_is_mine, keep, conflicts, kept)
                 continue
-            row, gone, there = (m, used_o, born_o) if m is not None else (o, used_m, born_m)
+            row, gone = (m, used_o) if m is not None else (o, used_m)
             if row is None:
                 continue
-            # A cherry-pick brings ids its side had issued without their issues: an id counts as
-            # issued there only when that side's history has the issue.
-            if iid in gone and iid in there:
+            if iid in gone and iid not in used_b:
                 conflicts.append(Conflict("id", iid, "issued on both sides as different issues, one "
-                                          "of them deleted since") if twins(iid) else
-                                 Conflict("delete", iid, "deleted on one side, on the other not"))
+                                          "of them deleted since"))
             merged[iid] = row
             continue
         if m is None and o is None:
@@ -442,9 +432,9 @@ def merge_sides(base: Side, mine: Side, other: Side, head_is_mine: bool,
         elif m == b:
             merged[iid] = o
         else:
-            merged[iid] = merge_issue(iid, b, m, o, head_is_mine, keep, conflicts, kept)
+            merged[iid] = merge_issue(iid, b, m, o, head_is_mine, keep, conflicts, kept, dep_order)
     known = base.issues.keys() | mine.issues.keys() | other.issues.keys()
-    named = {c.target for c in conflicts}
+    named = {c.target for c in conflicts if c.kind in ("id", "delete")}
     for iid, row in merged.items():
         for d in row.get("dependencies") or []:
             target = d.get("depends_on_id")
@@ -476,7 +466,7 @@ def merge_sides(base: Side, mine: Side, other: Side, head_is_mine: bool,
 
     # allocator
     alloc = dict(head.allocator) if head.allocator else dict(tail.allocator)
-    used = sorted(used_m | used_o | set(base.allocator.get("used_ids") or []))
+    used = sorted(used_m | used_o | used_b)
     counters: Dict[str, int] = {}
     for side in (base, mine, other):
         for parent, n_ in (side.allocator.get("child_counters") or {}).items():
@@ -487,38 +477,67 @@ def merge_sides(base: Side, mine: Side, other: Side, head_is_mine: bool,
     return merged, ids, mems, alloc, events, conflicts, kept
 
 
+def _refuse_shared(lines: Set[str]) -> None:
+    if lines:
+        raise MergeRefused(f"{len(lines)} store event(s) are on both sides but not in their merge base: the "
+                           "same writes came by different commits (a cherry-pick, or a branch rebased "
+                           "after another clone had it), so there is no common state to compare with. "
+                           "Abort the git operation and redo the fewer writes on the other side")
+
+
+def _kept_events(kept: Dict[str, List[str]], keep: Optional[str], result: "MergeResult",
+                 merged: Dict[str, Dict[str, Any]], actor: str) -> List[str]:
+    """What --keep decided, one event per issue: without it two clones that decided opposite ways
+    would hold the same history and different issues."""
+    now = timeutil.now_iso()
+    out = []
+    for iid, fields in kept.items():
+        result.kept.append(f"{iid}: {', '.join(fields)} from {keep}")
+        data = {"fields": fields, "side": keep, "values": {f: merged[iid][f] for f in sorted(fields)
+                                                           if merged[iid].get(f) is not None}}
+        out.append(go_json({"_type": "event", "id": f"ev-{uuid.uuid4().hex}", "kind": "merge_kept",
+                            "issue_id": iid, "memory_key": None, "actor": actor, "created_at": now,
+                            "data": data}))
+    return out
+
+
 # -- applying ---------------------------------------------------------------------------------
 
 def run_merge(store_dir: Path, *, keep: Optional[str] = None, dry_run: bool = False,
-              hot_path: Optional[Path] = None) -> MergeResult:
+              hot_path: Optional[Path] = None, actor: str = "") -> MergeResult:
     checkout = store_dir.parent
     where = store_dir.name
     if (checkout / syncmod.EXPORTS_DIRNAME / syncmod.EVENTS).is_file() and where != syncmod.EXPORTS_DIRNAME \
             and not (store_dir / syncmod.EVENTS).is_file():
         raise MergeRefused("the tracked files are still in .beads/: move them to .cairn/ first (cairn 0.7.0)")
     op, other_ref = operation(checkout)
+    if op == "cherry-pick":
+        files = " ".join(f"{where}/{n}" for n in syncmod.EXPORT_FILES)
+        raise MergeRefused("a cherry-pick is not joined: its store writes would later meet themselves "
+                           "when the branch is merged. Abort it and merge or rebase the branch; or take "
+                           f"only the commit's other files: git checkout HEAD -- {files}, then "
+                           "git cherry-pick --continue")
     rc, head_ref = _git(checkout, "rev-parse", "HEAD")
     if rc != 0:
         raise MergeRefused("git has no HEAD commit here")
     head_ref = head_ref.strip()
-    ref_name = {n: r for r, n in OPERATIONS}[op]
     head = read_side(checkout, where, head_ref, "HEAD")
+    done = False
     if op == "rebase":
         # A rebase replays the branch one commit at a time, but the store holds the history of the
         # branch's tip (orig-head): that tip is joined whole, at the first step that conflicts.
-        tip = _orig_head(checkout)
-        if not tip:
-            raise MergeRefused("cannot tell which branch git is rebasing (no orig-head)")
+        folder, tip, onto = _rebase_state(checkout)
         base_ref = _merge_base(checkout, head_ref, tip, "HEAD and the branch being rebased")
         mine, other, head_is_mine = read_side(checkout, where, tip, "the branch being rebased"), head, False
-        done = set(mine.events) <= set(head.events)
+        fresh_lines = set(mine.events) - set(read_side(checkout, where, base_ref, "the merge base").events)
+        _refuse_shared(fresh_lines & set(read_side(checkout, where, onto, "the commit rebased onto").events))
+        done = bool(fresh_lines) and fresh_lines <= set(head.events)
         if not done:
-            _refuse_dropped(checkout, where, base_ref, tip, set(head.events))
+            _refuse_dropped(checkout, where, folder, base_ref, tip, other_ref, set(head.events))
     else:
-        mine, head_is_mine, done = head, True, False
-        other = read_side(checkout, where, other_ref, ref_name)
-        base_ref = (_merge_base(checkout, head_ref, other_ref, "HEAD and MERGE_HEAD") if op == "merge"
-                    else _parent(checkout, other_ref, ref_name))
+        mine, head_is_mine = head, True
+        other = read_side(checkout, where, other_ref, "MERGE_HEAD")
+        base_ref = _merge_base(checkout, head_ref, other_ref, "HEAD and MERGE_HEAD")
     result = MergeResult(op, f"{mine.name} ({mine.ref[:12]})")
 
     path = db_path(store_dir)
@@ -532,6 +551,9 @@ def run_merge(store_dir: Path, *, keep: Optional[str] = None, dry_run: bool = Fa
         finally:
             conn.close()
 
+    if set(mine.events) | set(other.events) <= set(store_events):
+        raise MergeRefused("the store already holds both sides' history (two worktrees of one "
+                           "store): regenerate the files from it (tools/refresh-beads-exports.sh)")
     if done:
         # A later step: HEAD already holds the whole branch's store history. The step brings
         # nothing, and HEAD's files are the state.
@@ -543,20 +565,17 @@ def run_merge(store_dir: Path, *, keep: Optional[str] = None, dry_run: bool = Fa
             _write_files(store_dir, where, checkout, out, result, other_ref, head_ref)
         return result
 
-    if op == "merge" and len(store_events) > max(len(head.events), len(other.events)) and all(
-            store_events[:len(s.events)] == s.events for s in (head, other)):
-        raise MergeRefused("the store already holds both sides' history (two worktrees of one "
-                           "store): regenerate the files from it (tools/refresh-beads-exports.sh)")
     base = read_side(checkout, where, base_ref, "the merge base")
     merged, order, mems, alloc, events, conflicts, kept = merge_sides(
-        base, mine, other, head_is_mine, keep, picked=op == "cherry-pick")
-    result.conflicts, result.kept = conflicts, kept
+        base, mine, other, head_is_mine, keep)
+    result.conflicts = conflicts
     result.added_events = len(events) - len(mine.events)
     result.issues_in = {"base": len(base.issues), "mine": len(mine.issues), "other": len(other.issues),
                         "merged": len(merged)}
     _refuse_unexported(store_events, events, mine)
     if conflicts:
         raise MergeRefused(f"{len(conflicts)} conflict(s); nothing was written", conflicts)
+    events += _kept_events(kept, keep, result, merged, actor)
     with tempfile.TemporaryDirectory(prefix="cairn-merge-") as tmp:
         def build(name: str, rows: Sequence[Dict[str, Any]], bodies: Dict[str, str],
                   used: Dict[str, Any], history: List[str]) -> Tuple[Path, List[str]]:
@@ -578,8 +597,7 @@ def run_merge(store_dir: Path, *, keep: Optional[str] = None, dry_run: bool = Fa
             fresh, warned = build("joined", [merged[i] for i in order if i in merged], mems, alloc, events)
         except SourceError as exc:
             raise MergeRefused(f"the joined rows do not make a valid store: {exc}") from exc
-        # A cherry-pick brings one commit's changes, not all its side has.
-        out, problems = _verify(fresh, events, [mine] if op == "cherry-pick" else [mine, other], base)
+        out, problems = _verify(fresh, events, [mine, other], base)
         if problems:
             # An error a side's own store has already is no reason not to join it: `cairn forget`
             # leaves the links to what it deleted, which `check` calls an error in one store too.
@@ -609,35 +627,40 @@ def _refuse_unexported(store: List[str], joined: List[str], mine: Side) -> None:
                            "(tools/refresh-beads-exports.sh), then start it again")
 
 
-def _orig_head(checkout: Path) -> Optional[str]:
-    gitdir = git_dir(checkout)
-    for sub in ("rebase-merge", "rebase-apply"):
-        f = gitdir / sub / "orig-head" if gitdir else None
-        if f and f.is_file():
-            return f.read_text().strip() or None
-    return None
-
-
-def _refuse_dropped(checkout: Path, where: str, base_ref: str, tip: str, onto: Set[str]) -> None:
-    """The branch's tip is joined whole, so a commit the rebase leaves out (`rebase -i` with a
-    line removed, `--onto`) would come back in the store files. Refused when it holds store
-    writes that HEAD lacks."""
+def _rebase_state(checkout: Path) -> Tuple[Path, str, str]:
+    """(git's folder, the branch's tip before the rebase, the commit it is rebased onto)."""
     gitdir = git_dir(checkout)
     folder = gitdir / "rebase-merge" if gitdir else None
-    if folder is None or not (folder / "git-rebase-todo").is_file():
-        return                                             # the old `apply` backend keeps no list
-    listed: Set[str] = set()
-    for name in ("done", "git-rebase-todo"):
-        f = folder / name
-        for line in f.read_text(encoding="utf-8", errors="replace").splitlines() if f.is_file() else []:
-            words = [w for w in line.split() if not w.startswith("-")]
-            if len(words) > 1 and words[0] not in ("#", "drop", "d", "exec", "x", "label", "l", "reset", "t"):
-                rc, out = _git(checkout, "rev-parse", "-q", "--verify", f"{words[1]}^{{commit}}")
-                if rc == 0:
-                    listed.add(out.strip())
+    try:
+        tip, onto = ((folder / n).read_text().strip() for n in ("orig-head", "onto")) if folder else ("", "")
+    except OSError:
+        tip = onto = ""
+    if not folder or not tip or not onto or not (folder / "git-rebase-todo").is_file():
+        raise MergeRefused("cannot tell what git is rebasing (`git rebase --apply` keeps no list of its "
+                           "commits): abort it, and rebase without --apply, or merge")
+    return folder, tip, onto
+
+
+PICKS = ("pick", "p", "reword", "r", "edit", "e", "squash", "s", "fixup", "f", "merge", "m")
+
+
+def _refuse_dropped(checkout: Path, where: str, folder: Path, base_ref: str, tip: str, current: str,
+                    onto: Set[str]) -> None:
+    """The branch's tip is joined whole, so a commit the rebase leaves out (`rebase -i` with a line
+    removed, `--onto`, `rebase --skip` before this step) would come back in the store files. Refused
+    when it holds store writes that HEAD lacks: what is not lost is the step at hand, or to come."""
+    coming = {current}
+    for line in (folder / "git-rebase-todo").read_text(encoding="utf-8", errors="replace").splitlines():
+        words = [w for w in line.split() if not w.startswith("-")]
+        if len(words) > 1 and words[0] in PICKS:
+            rc, out = _git(checkout, "rev-parse", "-q", "--verify", f"{words[1]}^{{commit}}")
+            if rc == 0:
+                coming.add(out.strip())
     rc, out = _git(checkout, "rev-list", "--no-merges", f"{base_ref}..{tip}")
-    for commit in out.split() if rc == 0 else []:
-        if commit in listed:
+    if rc != 0:
+        raise MergeRefused("git cannot list the commits being rebased")
+    for commit in out.split():
+        if commit in coming:
             continue
         new = set((_show(checkout, commit, f"{where}/{syncmod.EVENTS}") or "").split("\n"))
         old = set((_show(checkout, f"{commit}^", f"{where}/{syncmod.EVENTS}") or "").split("\n"))
@@ -673,32 +696,55 @@ def _write_files(store_dir: Path, where: str, checkout: Path, out: Dict[str, str
     result.applied = True
 
 
-def _index(checkout: Path, where: str) -> Dict[str, str]:
-    """{file: blob id} of the four files as staged; an unmerged one is left out."""
-    rc, out = _git(checkout, "ls-files", "-s", "--", *[f"{where}/{n}" for n in syncmod.EXPORT_FILES])
+def _index(checkout: Path, where: str, commit: Optional[str] = None) -> Dict[str, str]:
+    """{file: blob id} of the four files as staged (an unmerged one is left out), or in a commit."""
+    ask = ("ls-files", "-s") if commit is None else ("ls-tree", commit)
+    rc, out = _git(checkout, *ask, "--", *[f"{where}/{n}" for n in syncmod.EXPORT_FILES])
     found: Dict[str, str] = {}
     for line in out.splitlines() if rc == 0 else []:
         meta, _, path = line.partition("\t")
-        _mode, blob, stage = meta.split()
-        if stage == "0":
+        fields = meta.split()                  # "mode blob stage", or "mode blob <id>" in a commit
+        blob = fields[1] if commit is None else fields[2]
+        if commit is not None or fields[2] == "0":
             found[path.rsplit("/", 1)[-1]] = blob
     return found
 
 
 def staged_by_merge(store_dir: Path) -> bool:
-    """The index holds exactly what `cairn merge` staged for the git operation now under way.
-    For a pre-commit check: such files are ahead of the store on purpose until the commit."""
-    checkout = store_dir.parent
+    """For a pre-commit check, during a git merge, rebase or cherry-pick: the staged store files are
+    ahead of the store on purpose, and `cairn sync` takes them in after the commit. True when the
+    index holds exactly what `cairn merge` staged for this operation; or, when only one side had
+    store writes and git took its files by itself, exactly that commit's four files, with every
+    event of the commits being joined and of this store in them."""
+    checkout, where = store_dir.parent, store_dir.name
     gitdir = git_dir(checkout)
     try:
-        record = json.loads((gitdir / RECORD).read_text(encoding="utf-8")) if gitdir else {}
-        _op, other = operation(checkout)
-    except (OSError, ValueError, MergeRefused):
+        op, other = operation(checkout)
+    except MergeRefused:
         return False
     rc, head = _git(checkout, "rev-parse", "HEAD")
-    return (rc == 0 and record.get("head") == head.strip() and record.get("other") == other
-            and len(record.get("files") or {}) == len(syncmod.EXPORT_FILES)
-            and record["files"] == _index(checkout, store_dir.name))
+    index = _index(checkout, where)
+    if rc != 0 or len(index) != len(syncmod.EXPORT_FILES):
+        return False
+    head = head.strip()
+    try:
+        record = json.loads((gitdir / RECORD).read_text(encoding="utf-8")) if gitdir else {}
+    except (OSError, ValueError):
+        record = {}
+    if (record.get("head"), record.get("other"), record.get("files")) == (head, other, index):
+        return True
+
+    def events(ref: str) -> Set[str]:
+        return {l for l in (_show(checkout, ref, f"{where}/{syncmod.EVENTS}") or "").split("\n") if l}
+    taken = next((c for c in (other, head) if _index(checkout, where, c) == index), None)
+    if taken is None or not db_path(store_dir).is_file():
+        return False
+    conn = open_db(db_path(store_dir))
+    try:
+        needed = set(events_lines(conn)) | events(head) | (events(other) if op == "merge" else set())
+    finally:
+        conn.close()
+    return needed <= events(taken)
 
 
 def _errors(db: Path) -> List[str]:

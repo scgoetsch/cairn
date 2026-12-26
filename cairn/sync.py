@@ -140,35 +140,32 @@ def merging(store_dir: Path) -> bool:
     return out.returncode == 0
 
 
-def uncommitted_merge(store_dir: Path) -> Optional[str]:
-    """The git operation whose result is in the files and not in a commit yet, else None. Until
-    the commit exists `git merge --abort` can take the files back, so the store must not follow
-    them. In a rebase, files that HEAD holds can still be taken back when they join two clones."""
-    def git(*args: str) -> Optional[str]:
-        try:
-            out = subprocess.run(["git", "-C", str(store_dir.parent), *args], capture_output=True,
-                                 text=True, timeout=30)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        return out.stdout if out.returncode == 0 else None
-    name = next((n for ref, n in (("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"))
-                 if git("rev-parse", "-q", "--verify", ref)), None)
-    gitdir = (git("rev-parse", "--absolute-git-dir") or "").strip()
-    if gitdir and any((Path(gitdir) / d).is_dir() for d in ("rebase-merge", "rebase-apply")):
-        name = "rebase"
-    if name is None:
+def _git_out(store_dir: Path, *args: str) -> Optional[str]:
+    try:
+        out = subprocess.run(["git", "-C", str(store_dir.parent), *args], capture_output=True,
+                             text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
         return None
-    tracked = file_lines(exports_dir(store_dir) / EVENTS)
-    if committed_lines(store_dir, "HEAD") != tracked:
+    return out.stdout if out.returncode == 0 else None
+
+
+def uncommitted_merge(store_dir: Path) -> Optional[str]:
+    """The git operation whose `--abort` can still take the tracked files back, else None: until it
+    is over the store must not follow them, because a store never goes backwards. A merge or a
+    single cherry-pick is over for the files once HEAD holds them; a rebase, or a cherry-pick of
+    several commits, only when it ends. (git reattaches HEAD to the branch as the last step of a
+    rebase, before it runs post-rewrite and while its folder is still there.)"""
+    gitdir = (_git_out(store_dir, "rev-parse", "--absolute-git-dir") or "").strip()
+    if not gitdir:
+        return None
+    has = lambda name: (Path(gitdir) / name).exists()  # noqa: E731
+    if (has("rebase-merge") or has("rebase-apply")) and _git_out(store_dir, "symbolic-ref", "-q", "HEAD") is None:
+        return "rebase"
+    if has("sequencer"):
+        return "revert" if has("REVERT_HEAD") else "cherry-pick"
+    name = next((n for ref, n in (("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick")) if has(ref)), None)
+    if name and committed_lines(store_dir, "HEAD") != file_lines(exports_dir(store_dir) / EVENTS):
         return name
-    if name == "rebase" and db_path(store_dir).is_file():
-        conn = open_db(db_path(store_dir))
-        try:
-            store = events_lines(conn)
-        finally:
-            conn.close()
-        if tracked[:len(store)] != store:
-            return name
     return None
 
 
@@ -195,18 +192,17 @@ def merge_holds_nothing_new(conn: sqlite3.Connection, store_dir: Path) -> bool:
     the other side has events the store lacks, another clone wrote: that stays diverged."""
     if not merging(store_dir):
         return False
-    store = events_lines(conn)
+    store = set(events_lines(conn))
     for ref in ("HEAD", "MERGE_HEAD"):
         lines = committed_lines(store_dir, ref)
         if lines is None:
             # No history there: a commit from before the store, or one that could not be read.
-            # Only the first has no issues file either.
-            if any(subprocess.run(["git", "-C", str(store_dir.parent), "cat-file", "-e",
-                                   f"{ref}:./{where}/{ISSUES}"], capture_output=True).returncode == 0
-                   for where in (store_dir.name, EXPORTS_DIRNAME)):
+            # Only of the first does git say that there is no issues file either.
+            if _git_out(store_dir, "ls-tree", ref, "--", f"{store_dir.name}/{ISSUES}",
+                        f"{EXPORTS_DIRNAME}/{ISSUES}") != "":
                 return False
             continue
-        if store[:len(lines)] != lines:
+        if not set(lines) <= store:              # lines, not a prefix: see merged_in
             return False
     return True
 
@@ -454,10 +450,10 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
             raise StoreError(f"{detail}; {stale_message(DIVERGED, store_dir)}")
         if state != BEHIND:
             return SyncResult(state, detail)
-        if uncommitted_merge(store_dir):
-            raise StoreError(stale_message(BEHIND, store_dir))
     else:
         state, detail, judged, count = BEHIND, "no store database here yet (a fresh clone)", 0, 0
+    if uncommitted_merge(store_dir):
+        raise StoreError(stale_message(BEHIND, store_dir))
     # A store moved from bd without an interactions log has no history until its first cairn
     # write, so no events.jsonl yet: the rows and the allocator are then the whole state.
     if not (beads / ISSUES).is_file():

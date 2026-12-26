@@ -308,8 +308,12 @@ store is **ahead** (writes not exported yet: the export refresh writes them), th
 which hold everything it has, and keeps the old one as `cairn.db.before-sync-<time>`), or they
 **diverged** (both clones wrote: refused, and `sync` says where the histories part; `cairn
 merge` joins their files, below). After a merge each clone finds every line of its own history in
-the joined file, and is **behind**. While git has a merge, rebase or cherry-pick under way whose
-files are not committed, `sync` waits: an abort can still take them back. A fresh clone has no
+the joined file, and is **behind**. While git has a merge, rebase or cherry-pick under way that has
+brought other files, `sync` waits: an abort can still take them back, and a store never goes
+backwards. For a merge that is until the commit; for a rebase, or a cherry-pick of several commits,
+until it ends (since 0.13.0; before, a hook's sync at the start of `git pull --rebase` left the other
+clone's writes in the store after an abort). `git rebase --apply` checks out the new base before
+there is any sign of a rebase, so there a sync from a post-checkout hook still comes early. A fresh clone has no
 database at all and `sync` builds it, with the prefix `init` recorded in `.cairn/config.json` (or, failing that, the one
 prefix of the issue ids). Unmerged export files in git are never rebuilt from.
 
@@ -329,7 +333,7 @@ after the `Synced` line (`--json`: `warnings`).
 ### Two clones that both wrote: `cairn merge`
 
 When both clones wrote between pulls, the `git pull` that meets them conflicts on the store files.
-`cairn merge`, run then (during the merge, rebase or cherry-pick), joins the files, or refuses the
+`cairn merge`, run then (during the merge or rebase), joins the files, or refuses the
 whole merge and writes nothing (since 0.13.0; workspace-d3ct.1, designed with grok-peer):
 
 ```
@@ -346,21 +350,22 @@ and parent, `memory_set` the new body's hash, `comment_added` the comment's id),
 three-way merge of the four files, with git's merge base as the ancestor. "Mine" is the branch you
 are on: HEAD, or in a rebase the branch being replayed.
 
-- **events**: HEAD's lines byte for byte, then the other side's new ones. Every line of the base must
-  still be in both sides. Each clone then finds its own history in the file, in whatever order.
+- **events**: HEAD's lines byte for byte, then the other side's new ones, then one `merge_kept` for
+  each issue `--keep` settled. Every line of the base must still be in both sides. Each clone then finds its own history in the file, in whatever order.
 - **issues**: a field only one side changed takes that side's value; notes that both sides only
   appended to keep both (HEAD's first), first notes included; labels, dependencies and comments merge
-  as three-way sets; `updated_at` takes the later; `status`, `closed_at`, `close_reason` and
-  `defer_until` move as one group. Anything else both sides changed differently is a conflict, a
-  claim included.
+  as three-way sets; `updated_at` takes the later; `status`, `closed_at`, `close_reason`,
+  `defer_until`, `assignee` and `started_at` move as one group, so a claim is never spliced with a
+  close, a defer or an assignment. Anything else both sides changed differently is a conflict.
 - **conflicts that refuse**: a contested field; two issues under one id (two clones that both add a
   child to one parent take the same child number for certain); a delete against an edit, or against
   a new link to the deleted issue; a memory rewritten differently on both sides, or forgotten on one
   and rewritten on the other; notes one side replaced. Each is named, with both values; exit is 2.
 - a `cairn verify` is an event and never a conflict. It counts for the text that was checked: a
   check of the old text on one clone does not vouch for the other clone's rewrite.
-- `--keep mine` or `--keep other` settles contested plain fields and the status group (the claim
-  fields go with it) with one side's value, and says which; it never settles the others.
+- `--keep mine` or `--keep other` settles contested plain fields and the status group with one
+  side's value, says which, and records it (`cairn history <id>`: `merge_kept`); it never settles the
+  others. Two clones that settled one conflict in opposite ways are refused when they meet.
   `--dry-run` checks and reports.
 
 Before a file is written: every event of the store must be in the result (no unexported writes);
@@ -369,14 +374,26 @@ history byte for byte and hold every event of both sides, every issue and memory
 the event that deleted it, and every id either side issued; and `cairn check` must find no error
 that neither side has already.
 
-Refused by design: a criss-cross history (two merge bases); a rebase that leaves out a commit with
-store writes, because the first step that conflicts joins the whole branch's store history (later
-commits that carried only store files become empty, and git drops them); a worktree that shares
-another checkout's store, which regenerates the files instead. `git rebase --skip` after the merge
-cannot be seen.
+Refused by design:
 
-`cairn merge --staged` exits 0 when the index holds exactly what `cairn merge` staged for the
-operation under way, for a pre-commit check that otherwise compares the staged files with the store.
+- a cherry-pick. Take only its other files (`git checkout HEAD --` the four store files, then
+  `git cherry-pick --continue`), or merge the branch;
+- store writes that are on both sides and not in their merge base: they came by different commits (a
+  cherry-pick git took without help, a branch rebased after another clone had it), so there is no
+  common state to compare with;
+- a criss-cross history (two merge bases);
+- a rebase that leaves out a commit with store writes (`drop`, `--skip`, `--onto`), because the first
+  step that conflicts joins the whole branch's store history (later commits that carried only store
+  files become empty, and git drops them). A `--skip` after that step cannot be seen: the skipped
+  commit's store writes stay;
+- `git rebase --apply`, which keeps no list of its commits;
+- a worktree that shares another checkout's store: merge in that checkout.
+
+`cairn merge --staged` is for a pre-commit check that otherwise compares the staged files with the
+store. During a git merge, rebase or cherry-pick it exits 0 when the staged store files are ahead of
+the store for a known reason: they are exactly what `cairn merge` staged, or, when only one side had
+store writes, exactly the files of the commit git took them from, with every event of this store in
+them. The store takes them in with `cairn sync` after the commit.
 The session hooks never merge. `dev/merge-fuzz.py` runs random writes on two clones of a real store
 through real pulls, aborts and several rounds, and compares each joined store with a prediction made
 from the snapshots alone.
