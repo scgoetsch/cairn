@@ -40,13 +40,16 @@ class MatchTest(unittest.TestCase):
         cue = "when-running::`git add -A`"
         for command in ('echo "<<EOF"\ngit add -A\nEOF\necho done', "# see <<EOF\ngit add -A",
                         "cat <<-E\n\tx\n\tE\ngit add -A", "cat <<A <<B\na\nA\nb\nB\ngit add -A",
-                        "echo $((1<<x))\ngit add -A", "cat <<\\E\nit's\nE\ngit add -A",
+                        "echo $((1<<x))\ngit add -A", "if (( 1<<2 )); then\ngit add -A\nfi",
+                        'echo "$(( (1<<2)*(3) ))"\ngit add -A', "((git add -A); true)", "((n<<=1))\ngit add -A",
+                        "cat <<\\E\nit's\nE\ngit add -A",
                         "git commit -m \"$(cat <<'EOF'\ndon't \"quote\"\nEOF\n)\" && git add -A",
                         "/usr/bin/sudo -u root git add -A", "/usr/bin/env X=1 git add -A"):
             self.assertTrue(self.hit(cue, running=command), command)
         for command in ("cat <<'END-HERE'\ngit add -A\nEND-HERE\necho ok",
                         "cat <<EOF\nbody\n EOF\ngit add -A\nEOF", "cat <<A <<B\na\nA\ngit add -A\nB\n:",
-                        "cat <<'A B'\ngit add -A\nA B", "cat <<E\ngit add -A",
+                        "cat <<'A B'\ngit add -A\nA B", "echo $((1<<x\ngit add -A\n))",
+                        "cat <<E\ngit add -A",
                         "git commit -m \"$(cat <<'EOF'\ndon't\ngit add -A\nEOF\n)\"",
                         "sudo --prompt 'git add -A' true"):
             self.assertFalse(self.hit(cue, running=command), command)

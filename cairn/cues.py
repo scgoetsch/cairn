@@ -68,8 +68,11 @@ def _bare(text: str) -> str:
                 where.pop()
         elif c == "\\":
             step = 2
-        elif text.startswith("$((", i) and "))" in text[i:]:
-            step = text.index("))", i) + 2 - i          # arithmetic: its << is a shift
+        elif "((" in text[i:i + 3] and _arithmetic_end(text, i, state):
+            end = _arithmetic_end(text, i, state)       # its << is a shift, its lines no commands
+            out.append(text[i:end].replace("\n", " "))
+            i = end
+            continue
         elif text.startswith("$(", i):
             where.append("(")
             step = 2
@@ -105,6 +108,27 @@ def _bare(text: str) -> str:
         out.append(text[i:i + step])
         i += step
     return "".join(out)
+
+
+def _arithmetic_end(text: str, at: int, state: str) -> int:
+    """Where `$((...))`, or outside quotes `((...))`, that starts here ends; 0 when there is none.
+    Without a `))` that closes both at once it is a subshell in parentheses, as in bash."""
+    if text.startswith("$((", at):
+        i = at + 3
+    elif state != '"' and text.startswith("((", at):
+        i = at + 2
+    else:
+        return 0
+    depth = 0
+    while i < len(text):
+        if text[i] == "(":
+            depth += 1
+        elif text[i] == ")":
+            if not depth:
+                return i + 2 if text.startswith("))", i) else 0
+            depth -= 1
+        i += 1
+    return 0
 
 
 def _after_heredocs(text: str, at: int, pending: List[Tuple[str, bool]]) -> int:
