@@ -13,7 +13,7 @@ Comparing the store's lines with the file's gives one of:
   behind    the files have events the store does not (a pull, or another clone's push): the
             store is rebuilt from the files, which hold everything it has (`cairn sync`)
   diverged  neither is a prefix of the other: two clones wrote. Refused here; `cairn merge`
-            joins them during the git merge or rebase that met them (since 0.9.0). The other
+            joins them during the git merge or rebase that met them (since 0.13.0). The other
             clone then finds its history inside the merged file and is behind (merged_in).
 
 While the store is behind or diverged every write is refused, so nobody claims work another
@@ -115,7 +115,7 @@ def relation(store: List[str], tracked: List[str]) -> str:
 
 
 def merged_in(store: List[str], tracked: List[str]) -> bool:
-    """The other clone after `cairn merge` (since 0.9.0): the file is this store's history with
+    """The other clone after `cairn merge` (since 0.13.0): the file is this store's history with
     the merging clone's lines inserted at the fork, i.e. the common prefix, other lines, then this
     store's own suffix byte for byte as one block, then anything appended since. A changed or
     dropped line of this store's, or its suffix split up, is still diverged (an id-set test is what

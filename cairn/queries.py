@@ -19,13 +19,14 @@ store (2026-09-30) rather than assumed:
 
 from __future__ import annotations
 
+import difflib
 import functools
 import json
 import sqlite3
 import uuid
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
-from . import timeutil
+from . import cues, links, timeutil
 
 BLOCKING_TYPE = "blocks"
 PARENT_TYPE = "parent-child"
@@ -295,6 +296,11 @@ class Snapshot:
                 self.parents_of.setdefault(dep["issue_id"], []).append(dep["depends_on_id"])
                 self.children_of.setdefault(dep["depends_on_id"], []).append(dep["issue_id"])
         self._blocked: Optional[Dict[str, List[str]]] = None
+        # bd's "wisps": exported by `export --all` and shown by `show` and
+        # `blocked`, but left out of `list` and `ready`.
+        self.ephemeral: Set[str] = {
+            issue_id for issue_id, row in self.issues.items()
+            if row["extra"] and json.loads(row["extra"]).get("ephemeral") is True}
 
     # -- blocking ---------------------------------------------------------
 
@@ -342,11 +348,14 @@ class Snapshot:
                     stack.append(child)
         return found
 
-    def ordered(self, ids: Iterable[str]) -> List[str]:
+    def ordered(self, ids: Iterable[str], *, oldest_first: bool = False) -> List[str]:
+        """Priority, then creation time at one-second resolution, then id. Newest first, but
+        `ready` lists the oldest first since bd 1.3 (1.1.2: newest there too)."""
+        sign = 1 if oldest_first else -1
+
         def key(issue_id: str):
             row = self.issues[issue_id]
-            # newest first, at one-second resolution, inside an ascending sort
-            return (row["priority"], -timeutil.epoch_seconds(row["created_at"]), issue_id)
+            return (row["priority"], sign * timeutil.epoch_seconds(row["created_at"]), issue_id)
         return sorted(ids, key=key)
 
     def ready(self, *, now: str, include_deferred: bool = False,
@@ -357,7 +366,7 @@ class Snapshot:
         scope = self.descendants(parent) if parent else None
         out = []
         for issue_id, row in self.issues.items():
-            if row["status"] != "open" or issue_id in blocked:
+            if row["status"] != "open" or issue_id in blocked or issue_id in self.ephemeral:
                 continue
             if scope is not None and issue_id not in scope:
                 continue
@@ -376,15 +385,20 @@ class Snapshot:
                        for p in self.parents_of.get(issue_id, []) if p in self.issues):
                     continue
             out.append(issue_id)
-        return self.ordered(out)
+        return self.ordered(out, oldest_first=True)
 
     def select(self, *, statuses: Optional[Sequence[str]] = None,
                include_closed: bool = False, parent: Optional[str] = None,
                issue_type: Optional[str] = None, priority: Optional[int] = None,
-               labels: Sequence[str] = ()) -> List[str]:
+               labels: Sequence[str] = (), assignee: Optional[str] = None,
+               no_assignee: bool = False,
+               spans: Sequence[Tuple[str, str, bool]] = ()) -> List[str]:
+        """`spans`: (column, stamp, after) triples; a row without that time never matches."""
         out = []
         children = set(self.children_of.get(parent, [])) if parent else None
         for issue_id, row in self.issues.items():
+            if issue_id in self.ephemeral:
+                continue
             if statuses:
                 if row["status"] not in statuses:
                     continue
@@ -397,6 +411,15 @@ class Snapshot:
             if priority is not None and row["priority"] != priority:
                 continue
             if any(label not in self.labels.get(issue_id, []) for label in labels):
+                continue
+            if assignee is not None and row["assignee"] != assignee:
+                continue
+            if no_assignee and row["assignee"]:
+                continue
+            if any(not row[col] or (timeutil.epoch_seconds(row[col]) <= timeutil.epoch_seconds(at)
+                                    if after else
+                                    timeutil.epoch_seconds(row[col]) >= timeutil.epoch_seconds(at))
+                   for col, at, after in spans):
                 continue
             out.append(issue_id)
         return self.ordered(out)
@@ -426,6 +449,7 @@ class Snapshot:
 
         shape: "export" (adds _type and comments, no parent),
                "list"   (adds parent),
+               "write"  (the row and its labels alone, as bd's write verbs print it),
                "show"   (dependencies expanded to issue objects, as bd does; plus
                          `dependents` and `comments`, which bd's show omits).
         """
@@ -438,6 +462,10 @@ class Snapshot:
             obj.update(json.loads(row["extra"]))
         if self.labels.get(issue_id):
             obj["labels"] = list(self.labels[issue_id])
+
+        if shape == "write":
+            rank = {name: i for i, name in enumerate(ISSUE_KEY_ORDER)}
+            return dict(sorted(obj.items(), key=lambda kv: (rank.get(kv[0], len(rank)), kv[0])))
 
         deps = self.deps_of.get(issue_id, [])
         if shape == "show":
@@ -498,15 +526,17 @@ def recall(conn: sqlite3.Connection, key: str) -> Optional[sqlite3.Row]:
 
 # -- health -----------------------------------------------------------------
 
-def blocks_cycles(conn: sqlite3.Connection) -> List[List[str]]:
+def blocks_cycles(conn: sqlite3.Connection,
+                  types: Sequence[str] = (BLOCKING_TYPE,)) -> List[List[str]]:
     """Each set of issues that block one another in a cycle (a strongly connected
-    component of the blocks edges with more than one member), members sorted,
-    sets sorted. Iterative Tarjan: dependency chains can be deeper than the
-    recursion limit. A self edge is reported by check on its own."""
+    component of the edges of `types`, the blocks edges by default, with more than
+    one member), members sorted, sets sorted. Iterative Tarjan: dependency chains
+    can be deeper than the recursion limit. A self edge is reported by check on
+    its own."""
     edges: Dict[str, List[str]] = {}
-    for src, dst in conn.execute("SELECT issue_id, depends_on_id FROM dependencies "
-                                 "WHERE type = ? ORDER BY issue_id, depends_on_id",
-                                 (BLOCKING_TYPE,)):
+    for src, dst in conn.execute("SELECT DISTINCT issue_id, depends_on_id FROM dependencies "
+                                 "WHERE type IN (SELECT value FROM json_each(?)) "
+                                 "ORDER BY issue_id, depends_on_id", (json.dumps(list(types)),)):
         edges.setdefault(src, []).append(dst)
     index: Dict[str, int] = {}
     low: Dict[str, int] = {}
@@ -578,27 +608,70 @@ def check(conn: sqlite3.Connection) -> Dict[str, List[str]]:
         errors.append(f"{row['issue_id']} has {row['n']} parents (expected at most one)")
     # dep add refuses a blocks cycle (as bd does); a store written before that,
     # or imported, can still hold one, and its members are missing from ready.
-    for members in blocks_cycles(conn):
+    blocks_only = blocks_cycles(conn)
+    for members in blocks_only:
         errors.append(f"blocks cycle: {', '.join(members)} (none of them can become ready)")
+    # dep add refuses these too since 0.8.1. A blocked parent blocks its children, so a
+    # cycle that runs through a parent-child edge and a blocks edge is the same deadlock
+    # (an epic that depends on its own child); one of parent-child edges alone is a
+    # hierarchy with no top.
+    for members in blocks_cycles(conn, (BLOCKING_TYPE, PARENT_TYPE)):
+        if members in blocks_only:
+            continue
+        inside = json.dumps(members)
+        waits = conn.execute(
+            "SELECT 1 FROM dependencies WHERE type = ? "
+            "AND issue_id IN (SELECT value FROM json_each(?)) "
+            "AND depends_on_id IN (SELECT value FROM json_each(?)) LIMIT 1",
+            (BLOCKING_TYPE, inside, inside)).fetchone()
+        errors.append(f"blocks and parent-child cycle: {', '.join(members)} (a blocked parent "
+                      "blocks its children: none of them can become ready)" if waits else
+                      f"parent-child cycle: {', '.join(members)}")
 
     if "schema_version" in keys:
         warnings.append("memory key 'schema_version' collides with the key bd's JSON "
                         "output reserves; `memories --json` cannot show that memory")
 
-    for edge in conn.execute("SELECT source_key, target, relation, target_kind "
-                             "FROM memory_edges ORDER BY source_key, target"):
+    bodies = {r["key"]: r["value"] for r in conn.execute("SELECT key, value FROM memories")}
+    warnings.extend(links.unknown_type_message(*found) for found in links.parse_edges(bodies)[1])
+    for key in sorted(bodies):
+        for kind, pattern in cues.cues_in(bodies[key]):
+            if cues.problem(kind, pattern):
+                warnings.append(f"memory {key}: {cues.problem(kind, pattern)}")
+
+    edges = list(conn.execute("SELECT source_key, target, relation, target_kind "
+                              "FROM memory_edges ORDER BY source_key, target"))
+    superseded = {e["target"] for e in edges if e["relation"] == "supersedes"}
+    contradictions = set()
+    for edge in edges:
         source, target = edge["source_key"], edge["target"]
         if edge["target_kind"] == "issue":
-            if target not in issue_ids:
+            if target in issue_ids:
+                continue
+            # An issue that is gone is a note; a slip in a memory key that looks like an issue id
+            # is a broken link.
+            meant = difflib.get_close_matches(target, keys, n=1, cutoff=0.85)
+            if meant:
+                warnings.append(f"memory {source} links to {target}, which is neither an issue nor "
+                                f"a memory here; did you mean {meant[0]}?")
+            else:
                 notes.append(f"memory {source} refers to issue {target}, which is not in this store")
             continue
         if target == source:
             errors.append(f"self link: memory {source}")
+        elif target in tombstones and target not in keys and edge["relation"] == "supersedes":
+            # What replacing a memory leaves on purpose: the new body names the key it replaced.
+            notes.append(f"lineage: memory {source} -supersedes-> {target} "
+                         f"(deleted {tombstones[target]})")
         elif target not in keys:
             why = (f" (deleted {tombstones[target]})" if target in tombstones else "")
             errors.append(f"dangling link: memory {source} -{edge['relation']}-> {target}{why}")
         elif edge["relation"] == "supersedes":
             warnings.append(f"unswept supersedes: {source} supersedes {target}, which is still stored")
+        elif edge["relation"] == "contradicts" and not superseded & {source, target}:
+            contradictions.add(tuple(sorted((source, target))))
+    warnings.extend(f"unresolved contradiction: {one} <-> {other} (one should supersede the other)"
+                    for one, other in sorted(contradictions))
     return {"errors": errors, "warnings": warnings, "notes": notes}
 
 

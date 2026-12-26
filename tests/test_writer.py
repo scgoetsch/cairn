@@ -8,6 +8,7 @@ import os
 import sqlite3
 import subprocess
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 from unittest import mock
@@ -144,7 +145,7 @@ class FieldTest(WritableCase):
         self.w("update", issue_id, "--notes", "N1")              # from nothing: full shape
         self.w("update", issue_id, "--append-notes", "N2")
         self.w("note", issue_id, 'N3 "quoted" <a&b>\nline two')
-        self.w("update", issue_id, "--notes", "replaced")        # not an append: full shape
+        self.w("update", issue_id, "--notes", "replaced", "--force")  # not an append: full shape
         self.w("note", issue_id, "N4")
         notes = [json.loads(e["data"]) for e in self.events(issue_id)
                  if e["kind"] == "field_change" and json.loads(e["data"])["field"] == "notes"]
@@ -190,16 +191,16 @@ class FieldTest(WritableCase):
     def test_the_shape_follows_the_text_not_the_command(self):
         issue_id = self.new("x")
         self.w("note", issue_id, "abc")                            # from nothing: full
-        self.w("update", issue_id, "--notes", "abcdef")            # extends: an append
-        self.w("update", issue_id, "--notes", "abcdef more", "--append-notes", "z")  # one event
-        self.w("update", issue_id, "--notes", "")                  # cleared: full, to null
+        self.w("update", issue_id, "--notes", "abcdef", "--force")  # extends: an append
+        self.w("update", issue_id, "--append-notes", "z")
+        self.w("update", issue_id, "--clear-notes")                # cleared: full, to null
         self.w("note", issue_id, "fresh")                          # from null: full
         self.w("update", issue_id, "--append-notes", " ")          # whitespace tail kept
         self.assertEqual(self.notes_events(issue_id), [
             {"field": "notes", "old_value": None, "new_value": "abc"},
             {"field": "notes", "appended": "def"},
-            {"field": "notes", "appended": " more\nz"},
-            {"field": "notes", "old_value": "abcdef more\nz", "new_value": None},
+            {"field": "notes", "appended": "\nz"},
+            {"field": "notes", "old_value": "abcdef\nz", "new_value": None},
             {"field": "notes", "old_value": None, "new_value": "fresh"},
             {"field": "notes", "appended": "\n "},
         ])
@@ -244,7 +245,7 @@ class FieldTest(WritableCase):
         issue_id = self.new("x")
         self.w("defer", issue_id, "--until", "2099-01-01")
         row = self.row(issue_id)
-        self.assertEqual((row["status"], row["defer_until"]), ("deferred", "2099-01-01T00:00:00Z"))
+        self.assertEqual((row["status"], row["defer_until"]), ("deferred", local_midnight(2099, 1, 1)))
         self.assertNotIn(issue_id, self.ready())
         self.w("undefer", issue_id)
         row = self.row(issue_id)
@@ -261,6 +262,167 @@ class FieldTest(WritableCase):
                          [("alice", "first"), ("alice", "second")])
 
 
+def local_midnight(*day: int) -> str:
+    return datetime(*day).astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Bd14Test(WritableCase):
+    """What bd changed after 1.1.2, as measured on 1.4.2 (README, "Following bd 1.4")."""
+
+    def refused(self, *argv, actor="alice", code=1):
+        got, _, err = self.cli(*argv, "--actor", actor)
+        self.assertEqual(got, code, err)
+        return err
+
+    def test_notes_are_not_replaced_without_force(self):
+        i = self.new("x")
+        self.w("update", i, "--notes", "a")
+        self.w("update", i, "--notes", "a")
+        self.assertIn("--append-notes to preserve history", self.refused("update", i, "--notes", "b"))
+        self.assertIn("--clear-notes", self.refused("update", i, "--notes", ""))
+        self.refused("update", i, "--notes", "b", "--append-notes", "c")
+        self.refused("update", i, "--notes", "b", "--clear-notes")
+        self.assertEqual(self.row(i)["notes"], "a")
+        self.w("update", i, "--notes", "b", "--force")
+        self.assertEqual(self.row(i)["notes"], "b")
+        self.w("update", i, "--clear-notes")
+        self.assertIsNone(self.row(i)["notes"])
+
+    def test_a_live_claim_of_another_is_not_closed(self):
+        i = self.new("x")
+        self.w("update", i, "--claim", actor="A")
+        self.assertIn('held by "A"', self.refused("close", i, actor="B"))
+        self.refused("update", i, "--status", "closed", actor="B")
+        self.assertEqual(self.row(i)["status"], "in_progress")
+        self.w("update", i, "-p", "0", actor="B")                  # other edits are open to all
+        self.w("close", i, "--force", actor="B")
+        assigned = self.new("assigned, never started", "-a", "A")
+        self.w("close", assigned, actor="B")                       # only a live claim is protected
+
+    def test_no_verb_releases_a_live_claim_of_another_unforced(self):
+        for argv in (("defer", "ID"), ("defer", "ID", "--until", "+1d"), ("reopen", "ID"),
+                     ("update", "ID", "--status", "open"), ("update", "ID", "--status", "deferred"),
+                     ("update", "ID", "--defer", "+1d")):
+            with self.subTest(argv=argv):
+                i = self.new("x")
+                self.w("update", i, "--claim", actor="A")
+                call = [i if a == "ID" else a for a in argv]
+                self.assertIn('held by "A"', self.refused(*call, actor="B"))
+                self.assertEqual((self.row(i)["status"], self.row(i)["assignee"]), ("in_progress", "A"))
+                self.w(*call, "--force", actor="B")
+                self.assertNotEqual(self.row(i)["status"], "in_progress")
+                j = self.new("own")
+                self.w("update", j, "--claim", actor="A")
+                self.w(*[j if a == "ID" else a for a in argv], actor="A")      # one's own: free
+        i = self.new("no change")
+        self.w("update", i, "--claim", actor="A")
+        self.w("update", i, "--status", "in_progress", actor="B")
+
+    def test_claim_with_force_takes_over(self):
+        i = self.new("x")
+        self.w("update", i, "--claim", actor="A")
+        self.assertIn("already claimed by A", self.refused("update", i, "--claim", actor="B"))
+        self.w("update", i, "--claim", "--force", actor="B")
+        self.assertEqual((self.row(i)["status"], self.row(i)["assignee"]), ("in_progress", "B"))
+        self.w("close", i, actor="B")
+        self.assertIn("not claimable", self.refused("update", i, "--claim", "--force", actor="A"))
+
+    def test_a_mistyped_filter_is_named(self):
+        self.new("x")
+        for verb in ("count", "list"):
+            self.assertIn("unknown status 'opne'", self.refused_read(verb, "--status", "opne"))
+        for verb in ("count", "list", "ready"):
+            code, _, err = self.cli(verb, "--type", "tsk")
+            self.assertEqual(code, 0)
+            self.assertIn("no issue here has type 'tsk' (types in use: task)", err)
+            self.assertEqual(self.cli(verb, "--type", "task")[2], "")
+        code, _, err = self.cli("ready", "--claim", "--type", "tsk", "--actor", "A")
+        self.assertEqual(code, 1)
+        self.assertIn("no issue here has type 'tsk'", err)
+
+    def refused_read(self, *argv):
+        code, out, err = self.cli(*argv)
+        self.assertEqual((code, out), (2, ""))
+        return err
+
+    def test_a_parent_with_an_open_child_is_not_closed(self):
+        p = self.new("p")
+        kid = self.new("kid", "--parent", p)
+        self.assertIn("1 open child issue(s)", self.refused("close", p))
+        self.w("close", kid)
+        self.w("close", p)
+
+    def test_unclaim(self):
+        i = self.new("x")
+        self.refused("unclaim", i)
+        self.w("update", i, "--claim", actor="A")
+        self.refused("unclaim", i, actor="B")
+        self.w("unclaim", i, actor="A")
+        self.assertEqual((self.row(i)["assignee"], self.row(i)["status"]), (None, "open"))
+
+    def test_metadata_keeps_its_types_and_reaches_the_export(self):
+        i = self.new("x")
+        self.w("update", i, "--set-metadata", "n=2", "--set-metadata", "b=true",
+               "--set-metadata", "s=007", "--set-metadata", 'o={"z":1}')
+        self.w("update", i, "--unset-metadata", "b")
+        self.refused("update", i, "--set-metadata", "bad")
+        want = {"n": 2, "s": "007", "o": '{"z":1}'}
+        self.assertEqual(json.loads(self.cli("show", i, "--json")[1])[0]["metadata"], want)
+        rows = [json.loads(line) for line in self.cli("export")[1].splitlines()]
+        self.assertEqual([r["metadata"] for r in rows if r["id"] == i], [want])
+
+    def test_a_lease_ends_with_its_claim(self):
+        i = self.new("x")
+        self.w("update", i, "--claim")
+        conn = sqlite3.connect(db_path(self.store_dir))      # as an import from bd 1.4 leaves it
+        self.addCleanup(conn.close)
+        conn.execute("UPDATE issues SET extra = ? WHERE id = ?", (json.dumps(
+            {"lease_expires_at": "2099-01-01T00:00:00Z", "heartbeat_at": "2099-01-01T00:00:00Z",
+             "kept": 1}), i))
+        conn.commit()
+        self.w("close", i)
+        self.assertEqual(json.loads(self.row(i)["extra"]), {"kept": 1})
+
+    def test_dates(self):
+        from cairn.writer import WriteRefused, add_months, parse_when
+        self.assertEqual(parse_when("2099-06-01"), local_midnight(2099, 6, 1))
+        self.assertEqual(parse_when("2099-06-01T10:00:00Z"), "2099-06-01T10:00:00Z")
+        for text in ("+30min", "+1h", "-1d", "+3m", "+1y", "tomorrow"):
+            parse_when(text)
+        for text in ("someday", "+1q", "+99999999y"):
+            with self.assertRaises(WriteRefused):
+                parse_when(text)
+        self.assertEqual(add_months(datetime(2026, 1, 31), 1), datetime(2026, 3, 3))
+        self.assertEqual(add_months(datetime(2026, 11, 5), 14), datetime(2028, 1, 5))
+
+    def test_the_small_verbs(self):
+        a, b = self.new("a"), self.new("b", "--parent", self.new("p"))
+        self.w("label", "add", a, b, "x,y")
+        self.w("label", "remove", a, "y")
+        self.refused("label", "add", a, "typo", "z")               # `typo` is read as an id
+        self.assertEqual(json.loads(self.cli("label", "list", a, "--json")[1]), ["x"])
+        self.assertEqual(json.loads(self.cli("label", "list-all", "--json")[1]),
+                         [{"label": "x", "count": 2}, {"label": "y", "count": 1}])
+        self.w("assign", a, "joe")
+        self.w("priority", a, "0")
+        self.w("tag", a, "t")
+        self.w("link", a, b)
+        self.assertEqual((self.row(a)["assignee"], self.row(a)["priority"]), ("joe", 0))
+        self.assertIn(b, self.cli("dep", "list", a)[1])
+        up = json.loads(self.cli("dep", "list", b, "--direction", "up", "--json")[1])
+        self.assertEqual([x["id"] for x in up], [a])
+        self.assertEqual(json.loads(self.cli("children", b.rsplit(".", 1)[0], "--json")[1])[0]["id"],
+                         b)
+        self.w("close", b)
+        self.assertEqual(self.cli("count")[1], "3\n")
+        self.assertEqual(self.cli("count", "--status", "closed")[1], "1\n")
+        self.assertEqual(json.loads(self.cli("count", "--by-status", "--json")[1])["total"], 3)
+        self.assertEqual(self.cli("list", "--assignee", "joe")[1].count(a), 1)
+        self.assertEqual(self.cli("list", "--updated-after", "2099-01-01", "--json")[1].strip(), "[]")
+        self.refused("list", "--sort", "bogus", code=2)
+        self.assertIn("git push", self.refused("dolt", "push", code=2))
+
+
 class ClaimTest(WritableCase):
     def test_compare_and_swap(self):
         issue_id = self.new("x")
@@ -272,7 +434,11 @@ class ClaimTest(WritableCase):
         self.assertIn("already claimed by A", err)
         self.assertEqual(self.row(issue_id)["assignee"], "A")
         self.w("update", issue_id, "--claim", actor="A")                 # same actor: fine
-        self.w("update", issue_id, "--assignee", "B", actor="B")         # takeover, logged
+        code, _, err = self.cli("update", issue_id, "--assignee", "B", "--actor", "B")
+        self.assertEqual(code, 1)                                        # bd >= 1.3
+        self.assertIn('held by "A" (in_progress)', err)
+        self.assertEqual(self.row(issue_id)["assignee"], "A")
+        self.w("update", issue_id, "--assignee", "B", "--force", actor="B")  # takeover, logged
         self.w("update", issue_id, "--claim", actor="B")
         self.assertEqual(self.row(issue_id)["assignee"], "B")
         changes = [json.loads(e["data"]) for e in self.events(issue_id)
@@ -384,11 +550,82 @@ class DependencyTest(WritableCase):
         code, _, err = self.cli("dep", "add", b, a, "--actor", "x")
         self.assertEqual(code, 1, err)
 
-    def test_only_blocks_edges_make_a_cycle(self):
-        # bd accepts each of these (measured): the walk follows blocks edges only.
+    def test_an_epic_cannot_depend_on_its_own_child(self):
+        # bd 1.1.2 accepts this (measured) and both are then blocked for good: p by its
+        # open blocker k, k through its blocked parent (workspace-lp2r).
         p, k = self.new("p"), self.new("k")
         self.w("dep", "add", k, p, "--type", "parent-child")
-        self.w("dep", "add", p, k)
+        code, _, err = self.cli("dep", "add", p, k, "--actor", "x")
+        self.assertEqual(code, 1)
+        self.assertIn(f"adding dependency would create a cycle: {p} -> {k} -> {p}", err)
+        self.assertIn("a blocked parent blocks its children", err)
+        self.assertEqual({p, k}, set(self.ready()))
+        # at any depth, and from the other side: the child edge that would close it
+        g = self.new("g", "--parent", k)
+        self.assertEqual(self.cli("dep", "add", p, g, "--actor", "x")[0], 1)
+        a, b = self.new("a"), self.new("b")
+        self.w("dep", "add", a, b)
+        code, _, err = self.cli("dep", "add", b, a, "--type", "parent-child", "--actor", "x")
+        self.assertEqual(code, 1)
+        self.assertIn("a blocked parent blocks its children", err)
+        # a child may wait on its parent's sibling, or on its own parent: no cycle
+        s = self.new("s", "--parent", p)
+        self.w("dep", "add", k, s)
+        self.w("dep", "add", g, p)
+        self.assertEqual(self.cli("check", "--json")[0], 0)
+
+    def test_a_parent_child_cycle_is_refused(self):
+        x, y, z = self.new("x"), self.new("y"), self.new("z")      # workspace-zucd
+        self.w("dep", "add", x, y, "--type", "parent-child")
+        self.w("dep", "add", y, z, "--type", "parent-child")
+        code, _, err = self.cli("dep", "add", z, x, "--type", "parent-child", "--actor", "x")
+        self.assertEqual(code, 1)
+        self.assertIn(f"would create a cycle: {z} -> {x} -> {y} -> {z} (parent-child edges)", err)
+        self.assertEqual(len(self.snap().deps), 2)
+
+    def test_check_names_a_cycle_through_parent_edges_already_in_the_store(self):
+        # Stores written before 0.8.1, or imported from bd, can hold them.
+        p, k, x, y = self.new("p"), self.new("k"), self.new("x"), self.new("y")
+        self.w("dep", "add", k, p, "--type", "parent-child")
+        self.w("dep", "add", x, y, "--type", "parent-child")
+        conn = sqlite3.connect(db_path(self.store_dir))
+        self.addCleanup(conn.close)
+        with conn:
+            conn.executemany(
+                "INSERT INTO dependencies(issue_id, depends_on_id, type, created_at, created_by) "
+                "VALUES (?, ?, ?, '2026-10-19T00:00:00Z', 'old')",
+                [(p, k, "blocks"), (y, x, "parent-child")])
+        code, out, _ = self.cli("check", "--json")
+        self.assertEqual(code, 1)
+        self.assertEqual(sorted(e for e in json.loads(out)["errors"] if "cycle" in e), sorted([
+            f"blocks and parent-child cycle: {', '.join(sorted([p, k]))} (a blocked parent "
+            "blocks its children: none of them can become ready)",
+            f"parent-child cycle: {', '.join(sorted([x, y]))}"]))
+
+    def test_update_status_closed_is_the_same_close(self):
+        b, d = self.new("b"), self.new("d")                        # workspace-2abx
+        self.w("dep", "add", d, b)
+        code, _, err = self.cli("update", d, "--status", "closed", "--actor", "x")
+        self.assertEqual(code, 1)
+        self.assertIn(f"cannot close {d}: blocked by open issues [{b}]", err)
+        self.assertIn("(use --force to override)", err)
+        self.assertEqual(self.row(d)["status"], "open")
+        self.w("update", b, "--status", "closed")
+        row = self.row(b)
+        self.assertEqual((row["status"], row["close_reason"]), ("closed", "Closed"))
+        self.assertTrue(row["closed_at"])
+        status = [d for d in (json.loads(e["data"]) for e in self.events(b))
+                  if d.get("field") == "status"]
+        self.assertEqual(status[-1]["reason"], "Closed")
+        # a closed issue is left as it is, as `close` leaves it
+        before, events = dict(self.row(b)), len(self.events(b))
+        self.w("update", b, "--status", "closed")
+        self.assertEqual(dict(self.row(b)), before)
+        self.assertEqual(len(self.events(b)), events)
+        self.w("update", d, "--status", "closed")                 # the blocker is closed now
+
+    def test_related_and_discovered_from_never_make_a_cycle(self):
+        # bd accepts each of these (measured): only edges an issue waits along count.
         x, y = self.new("x"), self.new("y")
         self.w("dep", "add", x, y)
         self.w("dep", "add", y, x, "--type", "related")
@@ -463,7 +700,8 @@ class ConfirmationTest(WritableCase):
             self.w("note", a, "hi")
             self.w("close", a)
             self.w("reopen", a)
-        _, out, _ = self.cli("update", a, "--notes", "y", "--json", "--actor", "alice")
+        _, out, _ = self.cli("update", a, "--notes", "y", "--force", "--json",
+                              "--actor", "alice")
         self.assertEqual(json.loads(out)[0]["notes"], "y")
 
     def test_suggest_next_lists_only_what_the_close_made_ready(self):
@@ -773,7 +1011,8 @@ class ReviewFindingsTest(WritableCase):
     def test_json_on_every_write(self):
         a, b = self.new("a"), self.new("b")
         for argv in (["dep", "add", a, b], ["dep", "rm", a, b],
-                     ["remember", "--key", "mem-one", "v"], ["forget", "mem-one"],
+                     ["remember", "--key", "mem-one", "v"],
+                     ["verify", "mem-one"], ["forget", "mem-one"],
                      ["delete", b, "--force"]):
             code, out, err = self.cli("--json", *argv, "--actor", "x")
             self.assertEqual(code, 0, f"{argv}: {err}")

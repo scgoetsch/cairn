@@ -82,7 +82,7 @@ def random_writes(rng, clone, actor, targets, parents, keys, log):
     """Apply 1-5 writes; record what each changed in `log` (a list of (kind, target, value))."""
     for _ in range(rng.randint(1, 5)):
         op = rng.choice(["create", "child", "title", "priority", "claim", "note", "label", "comment",
-                         "remember", "close", "delete"])
+                         "remember", "verify", "close", "reopen", "delete"])
         t = rng.choice(targets)
         a = ["--actor", actor]
         if op == "create":
@@ -102,7 +102,7 @@ def random_writes(rng, clone, actor, targets, parents, keys, log):
             if cairn(clone, "update", t, "-p", str(v), *a, ok=False).returncode == 0:
                 log.append(("field", t, ("priority", v)))
         elif op == "claim":
-            if cairn(clone, "update", t, "--assignee", actor, *a, ok=False).returncode == 0:
+            if cairn(clone, "update", t, "--assignee", actor, "--force", *a, ok=False).returncode == 0:
                 log.append(("field", t, ("assignee", actor)))
         elif op == "note":
             if cairn(clone, "note", t, f"note by {actor}", *a, ok=False).returncode == 0:
@@ -120,6 +120,10 @@ def random_writes(rng, clone, actor, targets, parents, keys, log):
             v = f"body for {k} by {actor} {rng.randint(0, 1)}"
             if cairn(clone, "remember", "--key", k, "--force", v, *a, ok=False).returncode == 0:
                 log.append(("memory", k, v))
+        elif op == "verify":                              # an event only: never a conflict
+            cairn(clone, "verify", rng.choice(keys), *a, ok=False)
+        elif op == "reopen":
+            cairn(clone, "reopen", t, "--force", *a, ok=False)
         elif op == "close":
             if cairn(clone, "close", t, "--force", *a, ok=False).returncode == 0:
                 log.append(("field", t, ("status", "closed")))

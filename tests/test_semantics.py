@@ -154,13 +154,13 @@ class ReadyTest(StoreCase):
             issue("t-b", created_at="2026-09-10T10:00:01Z"),
             issue("t-c", created_at="2026-09-10 09:59:59"),
         ])
-        self.assertEqual(snap.ready(now=NOW), ["t-b", "t-a", "t-c"])
+        self.assertEqual(snap.ready(now=NOW), ["t-c", "t-a", "t-b"])
 
     def test_child_of_closed_parent_is_ready(self):
         snap = self.snap([issue("t-p", status="closed"), child("t-p.1", "t-p")])
         self.assertEqual(snap.ready(now=NOW), ["t-p.1"])
 
-    def test_order_is_priority_then_newest_first_then_id(self):
+    def test_order_is_priority_then_age_then_id(self):
         snap = self.snap([
             issue("t-low", priority=4, created_at="2026-09-10T10:00:09Z"),
             issue("t-old", priority=1, created_at="2026-09-10T10:00:01Z"),
@@ -170,6 +170,8 @@ class ReadyTest(StoreCase):
             issue("t-top", priority=0, created_at="2026-09-10T10:00:00Z"),
         ])
         self.assertEqual(snap.ready(now=NOW),
+                         ["t-top", "t-old", "t-new", "t-tie-a", "t-tie-b", "t-low"])
+        self.assertEqual(snap.select(),                 # only `ready` lists the oldest first
                          ["t-top", "t-new", "t-old", "t-tie-a", "t-tie-b", "t-low"])
 
     def test_filters(self):

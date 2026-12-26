@@ -1,6 +1,6 @@
 """`cairn merge`: join two clones that both wrote, during the git merge or rebase that met them.
 
-Until 0.9.0 a divergence was refused and one side's writes were redone by hand
+Until 0.13.0 a divergence was refused and one side's writes were redone by hand
 (workspace-7m8.21). This joins them when nothing is contested, and refuses the whole merge
 otherwise (workspace-d3ct.1, designed with grok-peer; the operator reversed the 2026-10-20
 no-merge decision on 2026-11-09).

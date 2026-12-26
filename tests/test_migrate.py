@@ -699,6 +699,17 @@ class DoltSeedTest(unittest.TestCase):
         self.assertEqual(doltseed.find_dolt_repo(self.beads.parent / "srv"),
                          server.parent.resolve())
 
+    def test_the_database_metadata_names_is_read_not_its_neighbours(self):
+        beads = self.beads.parent / "srv2" / ".beads"
+        for d in ("dolt/.dolt", "dolt/__gc_probe/.dolt", "dolt/hq/.dolt"):
+            (beads / d).mkdir(parents=True)
+        with self.assertRaisesRegex(doltseed.DoltError, "name one"):
+            doltseed.find_dolt_repo(beads)
+        (beads / "metadata.json").write_text(
+            '{"dolt_mode": "server", "dolt_database": "hq"}', encoding="utf-8")
+        for start in (beads, beads.parent):
+            self.assertEqual(doltseed.find_dolt_repo(start), (beads / "dolt" / "hq").resolve())
+
     def test_history_missing_a_current_id_is_an_error(self):
         self.data(history=["t-a"], current=["t-a", "t-b"], counters={})
         with self.assertRaisesRegex(doltseed.DoltError, "lacks current ids"):

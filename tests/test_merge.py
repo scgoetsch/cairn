@@ -203,6 +203,48 @@ class CleanMergeTest(MergeCase):
         self.assertTrue(s["notes"].endswith("late note"))
         self.finish_and_converge()
 
+    def stale(self, clone: Path) -> List[str]:
+        return [f["key"] for f in json.loads(self.ok(clone, "check", "--stale", "--json"))["stale"]]
+
+    def backdate(self, clone: Path, sql: str, *args: str) -> None:
+        conn = sqlite3.connect(clone / ".cairn" / "cairn.db")
+        conn.execute(sql, args)
+        conn.commit()
+        conn.close()
+
+    def test_a_check_travels_and_counts_for_the_body_it_was_made_on(self):
+        self.both_wrote(lambda c: self.w(c, "create", "--silent", "--title", "from a"),
+                        lambda c: self.w(c, "verify", "k", "--note", "read it", actor="bob"))
+        self.pull(self.b)
+        self.assertEqual(self.merge(self.b)[0], 0)
+        self.finish_and_converge()
+        for clone in (self.a, self.b):
+            self.assertIn("memory_verified", self.ok(clone, "export", "--events"))
+
+    def test_a_check_of_the_old_text_does_not_vouch_for_the_other_clones_rewrite(self):
+        def on_a(c):
+            self.w(c, "remember", "--key", "k", f"rewritten on a: {self.shared} is still pending")
+        self.both_wrote(on_a, lambda c: self.w(c, "verify", "k", actor="bob"))
+        self.pull(self.b)
+        code, _, err = self.merge(self.b)
+        self.assertEqual(code, 0, err)
+        self.finish_and_converge()
+        # the rewrite long ago, the check of the old text and the close just now
+        self.w(self.b, "close", self.shared, actor="bob")
+        self.backdate(self.b, "UPDATE memories SET updated_at = '2020-01-01T00:00:00Z' WHERE key = 'k'")
+        self.assertEqual(self.stale(self.b), ["k"])
+        self.w(self.b, "verify", "k", actor="bob")               # the text as it is now
+        self.assertEqual(self.stale(self.b), [])
+
+    def test_a_check_against_a_forget_leaves_it_forgotten(self):
+        self.both_wrote(lambda c: self.w(c, "forget", "k"),
+                        lambda c: self.w(c, "verify", "k", actor="bob"))
+        self.pull(self.b)
+        code, _, err = self.merge(self.b)
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("k", json.loads(self.ok(self.b, "memories", "--json")))
+        self.finish_and_converge()
+
     def test_dry_run_writes_nothing(self):
         self.disjoint()
         self.pull(self.b)

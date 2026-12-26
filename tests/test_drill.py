@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 ENABLED = os.environ.get("CAIRN_TEST_WITH_BD") == "1" and shutil.which("bd") is not None
-from .bdversion import CREATE_ID_REFUSED, STRICT_TAKEOVER, TARGET_DEP_ORDER  # noqa: E402
+from .bdversion import CREATE_ID_REFUSED, LOCAL_DATES, STRICT_TAKEOVER, TARGET_DEP_ORDER  # noqa: E402
 from cairn.importer import export_content  # noqa: E402
 REPO = Path(__file__).resolve().parents[1]
 # Compared per issue. Timestamps are compared as present/absent: the two stores
@@ -133,10 +133,10 @@ class DrillTest(unittest.TestCase):
         self.assertEqual([r[0] for r in results], [1, 1])
         for r in results:
             self.assertIn("already claimed by A", r[2])
-        # takeover: bd >= 1.3 wants --force over a live claim; cairn keeps 1.1's rule
+        # takeover: cairn and bd >= 1.3 want --force over a live claim; 1.1 has no such flag
         for s, (code, _, err) in zip(self.sides, (
                 s.run("update", s.ids["Child"], "--assignee", "B",
-                      *(["--force"] if STRICT_TAKEOVER and s.kind == "bd" else []), actor="B")
+                      *(["--force"] if STRICT_TAKEOVER or s.kind == "cairn" else []), actor="B")
                 for s in self.sides)):
             self.assertEqual(code, 0, f"{s.kind} takeover: {err}")
         self.same_exit("update", "Child", "--claim", actor="B")
@@ -170,7 +170,7 @@ class DrillTest(unittest.TestCase):
         self.same_exit("close", "Child", "--reason", "done it", actor="B")
         self.same_exit("defer", "Spare", "--until", "2099-01-01")
         self.same_exit("undefer", "Spare")
-        self.same_exit("defer", "Spare", "--until", "2099-06-01")
+        self.same_exit("defer", "Spare", "--until", "2099-06-01" if LOCAL_DATES else "2099-06-01T00:00:00Z")
         self.same_exit("dep", "add", "Spare", "Root", "--type", "related")
         self.same_exit("dep", "remove", "Spare", "Root")
 

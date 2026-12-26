@@ -262,6 +262,8 @@ def diff(store_dir: Path, workspace: Path, bd: str = "bd", now: Optional[str] = 
         # cannot hide an ordering bug.
         theirs_common = [i for i in dict.fromkeys(bd_ready) if i in set(ours)]
         ours_common = [i for i in ours if i in set(bd_ready)]
+        if theirs_common == snap.ordered(ours_common):
+            ours_common = theirs_common         # bd before 1.3 lists the newest first
         first = next((i for i, (a, b) in enumerate(zip(theirs_common, ours_common)) if a != b),
                      None)
         if first is not None:
@@ -289,7 +291,8 @@ def diff(store_dir: Path, workspace: Path, bd: str = "bd", now: Optional[str] = 
         # Every field of every issue, not only its status.
         bd_all = {i["id"]: i for i in _issues(
             bd_json(["list", "--all", "--limit", "0"], workspace, bd, deadline), "list --all")}
-        differences += _set_diff("issues", set(bd_all), set(snap.issues))
+        differences += _set_diff("issues", set(bd_all),
+                                 set(snap.select(include_closed=True)))
         common = sorted(set(bd_all) & set(snap.issues))
         per_issue = []
         for issue_id in common:

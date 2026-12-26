@@ -123,6 +123,12 @@ class RealBdTest(ThrowawayBdStore):
         ea = new("epic A", "-t", "epic")
         eb = new("epic B blocked by epic A", "-t", "epic"); dep(eb, ea)
         new("child of a blocked epic", "--parent", eb)
+        w = new("wisp, open", "--ephemeral")
+        dep(new("blocked by a wisp"), w)
+        new("ordinary child of a wisp", "--parent", w)
+        dep(new("wisp blocked by an issue", "--ephemeral"), x)
+        wp = new("wisp in progress", "--ephemeral"); bd("update", wp, "--claim")
+        wc = new("wisp, closed", "--ephemeral"); bd("close", wc)
         for priority in ("0", "1", "1", "3", "4"):
             new(f"priority {priority}", "-p", priority)
         bd("remember", "--key", "first-memory", "a body that links to [[second-memory]]")
@@ -140,6 +146,7 @@ class RealBdTest(ThrowawayBdStore):
         # the scenario really contains what it is meant to exercise
         self.assertGreaterEqual(len(snap.blocked()), 8)
         self.assertGreaterEqual(len(snap.issues), 30)
+        self.assertEqual(len(snap.ephemeral), 4)
         titles = {snap.issues[i]["title"] for i in snap.ready(now=shadow.timeutil.now_iso())}
         self.assertIn("grandchild of a future-deferred parent", titles)
         self.assertIn("child of a past-deferred parent", titles)
