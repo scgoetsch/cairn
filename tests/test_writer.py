@@ -299,6 +299,49 @@ class Bd14Test(WritableCase):
         assigned = self.new("assigned, never started", "-a", "A")
         self.w("close", assigned, actor="B")                       # only a live claim is protected
 
+    def test_no_verb_releases_a_live_claim_of_another_unforced(self):
+        for argv in (("defer", "ID"), ("defer", "ID", "--until", "+1d"), ("reopen", "ID"),
+                     ("update", "ID", "--status", "open"), ("update", "ID", "--status", "deferred"),
+                     ("update", "ID", "--defer", "+1d")):
+            with self.subTest(argv=argv):
+                i = self.new("x")
+                self.w("update", i, "--claim", actor="A")
+                call = [i if a == "ID" else a for a in argv]
+                self.assertIn('held by "A"', self.refused(*call, actor="B"))
+                self.assertEqual((self.row(i)["status"], self.row(i)["assignee"]), ("in_progress", "A"))
+                self.w(*call, "--force", actor="B")
+                self.assertNotEqual(self.row(i)["status"], "in_progress")
+                j = self.new("own")
+                self.w("update", j, "--claim", actor="A")
+                self.w(*[j if a == "ID" else a for a in argv], actor="A")      # one's own: free
+        i = self.new("no change")
+        self.w("update", i, "--claim", actor="A")
+        self.w("update", i, "--status", "in_progress", actor="B")
+
+    def test_claim_with_force_takes_over(self):
+        i = self.new("x")
+        self.w("update", i, "--claim", actor="A")
+        self.assertIn("already claimed by A", self.refused("update", i, "--claim", actor="B"))
+        self.w("update", i, "--claim", "--force", actor="B")
+        self.assertEqual((self.row(i)["status"], self.row(i)["assignee"]), ("in_progress", "B"))
+        self.w("close", i, actor="B")
+        self.assertIn("not claimable", self.refused("update", i, "--claim", "--force", actor="A"))
+
+    def test_a_mistyped_filter_is_named(self):
+        self.new("x")
+        for verb in ("count", "list"):
+            self.assertIn("unknown status 'opne'", self.refused_read(verb, "--status", "opne"))
+        for verb in ("count", "list", "ready"):
+            code, _, err = self.cli(verb, "--type", "tsk")
+            self.assertEqual(code, 0)
+            self.assertIn("no issue here has type 'tsk' (types in use: task)", err)
+            self.assertEqual(self.cli(verb, "--type", "task")[2], "")
+
+    def refused_read(self, *argv):
+        code, out, err = self.cli(*argv)
+        self.assertEqual((code, out), (2, ""))
+        return err
+
     def test_a_parent_with_an_open_child_is_not_closed(self):
         p = self.new("p")
         kid = self.new("kid", "--parent", p)

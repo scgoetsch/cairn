@@ -25,7 +25,11 @@ measurements on 1.1.2 still hold where not named), with these deliberate differe
     every member blocked for good: a blocked parent blocks its children;
   - `update --status closed` closes as `close` does: refused over an open
     blocker (the override is `close --force`), the default reason written, a
-    closed issue left as it is (bd not measured).
+    closed issue left as it is (bd not measured);
+  - no verb takes an issue in progress from another actor without --force: not
+    `update --status`, `update --defer`, `defer` or `reopen` either, which would
+    otherwise be ways round what `close` and `--assignee` refuse (bd not
+    measured); `update --claim --force` takes it over in one step.
 Measured and matched: a deferred or closed issue is not claimable; `close`
 refuses an issue with an open blocker unless forced; since bd
 1.3 a claim held by someone else, or an open child, refuses it too.
@@ -360,7 +364,7 @@ class Writer:
         with self.transaction() as now:
             row = self._issue(issue_id)
             if claim:
-                self._claim(now, row)
+                self._claim(now, row, force=force)
                 row = self._issue(issue_id)
             changes: Dict[str, Any] = {}
             close_reason: Optional[str] = None
@@ -392,10 +396,14 @@ class Writer:
                     changes.update(self._status_changes(now, row, status))
                     changes["close_reason"] = close_reason = DEFAULT_CLOSE_REASON
             elif status is not None:
+                if status != row["status"] and not force:
+                    self._refuse_other_holder(row, "change the status of")
                 changes.update(self._status_changes(now, row, status))
             if defer_until:
                 if status not in (None, "deferred"):
                     raise WriteRefused("--defer and --status together: pick one")
+                if not force:
+                    self._refuse_other_holder(row, "defer")
                 changes.update(self._status_changes(now, row, "deferred"))
                 changes["defer_until"] = defer_until
             self._set(now, row, changes, reason=close_reason)
@@ -457,10 +465,10 @@ class Writer:
             changes["defer_until"] = None
         return changes
 
-    def _claim(self, now: str, row: sqlite3.Row) -> None:
+    def _claim(self, now: str, row: sqlite3.Row, *, force: bool = False) -> None:
         """Compare-and-swap on the assignee: succeeds when the issue is neither
         closed nor deferred (bd 1.1.2 refuses both) and is unassigned or already
-        this actor's. Never overwrites another actor. Re-claiming one's own
+        this actor's. Overwrites another actor only with `force`. Re-claiming one's own
         in-progress issue changes nothing and writes nothing."""
         if row["assignee"] == self.actor and row["status"] == "in_progress":
             return
@@ -468,8 +476,8 @@ class Writer:
             "UPDATE issues SET assignee = ?, status = 'in_progress', "
             "started_at = COALESCE(started_at, ?), updated_at = ? "
             "WHERE id = ? AND status NOT IN ('closed', 'deferred') "
-            "AND (assignee IS NULL OR assignee = '' OR assignee = ?)",
-            (self.actor, now, now, row["id"], self.actor))
+            "AND (assignee IS NULL OR assignee = '' OR assignee = ? OR ?)",
+            (self.actor, now, now, row["id"], self.actor, force))
         if cur.rowcount != 1:
             fresh = self._issue(row["id"])
             if fresh["status"] in ("closed", "deferred"):
@@ -547,9 +555,11 @@ class Writer:
                 f"[{', '.join(open_blockers)}] "
                 f"(use {override or f'`cairn close {issue_id} --force`'} to override)")
 
-    def reopen(self, issue_id: str) -> None:
+    def reopen(self, issue_id: str, *, force: bool = False) -> None:
         with self.transaction() as now:
             row = self._issue(issue_id)
+            if not force:
+                self._refuse_other_holder(row, "reopen")
             self._set(now, row, self._status_changes(now, row, "open"))
 
     def unclaim(self, issue_id: str, *, force: bool = False) -> None:
@@ -582,11 +592,13 @@ class Writer:
             self._label_event(now, issue_id, "label_added" if add else "label_removed", label)
         return True
 
-    def defer(self, issue_id: str, until: Optional[str] = None) -> None:
+    def defer(self, issue_id: str, until: Optional[str] = None, *, force: bool = False) -> None:
         """Without a date the issue is parked until `undefer`, as in bd."""
         defer_until = parse_when(until) if until else None
         with self.transaction() as now:
             row = self._issue(issue_id)
+            if not force:
+                self._refuse_other_holder(row, "defer")
             changes = self._status_changes(now, row, "deferred")
             changes["defer_until"] = defer_until
             self._set(now, row, changes)

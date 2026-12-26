@@ -185,6 +185,7 @@ def cmd_ready(args, start: Path) -> int:
             return 1
         return report_issues(args, writer, [claimed], "Claimed", shape="list")
     snap = Snapshot(connect(start))
+    note_unused_type(snap, args.type)
     ids = snap.ready(now=timeutil.now_iso(), include_deferred=args.include_deferred,
                      priority=parse_priority(args.priority), issue_type=args.type,
                      parent=args.parent, assignee=args.assignee, unassigned=args.unassigned)
@@ -204,12 +205,27 @@ def cmd_ready(args, start: Path) -> int:
     return 0
 
 
-def cmd_list(args, start: Path) -> int:
-    snap = Snapshot(connect(start))
+def statuses_arg(args) -> Optional[List[str]]:
     statuses = [s.strip() for s in args.status.split(",")] if args.status else None
     for status in statuses or []:
         if status not in GLYPH:
             raise Refused(f"unknown status '{status}' (expected one of {', '.join(GLYPH)})")
+    return statuses
+
+
+def note_unused_type(snap: Snapshot, issue_type: Optional[str]) -> None:
+    """Any type can be stored, so one nobody uses is not an error; but an empty answer to a
+    mistyped filter must not read as `there are none`."""
+    used = sorted({row["issue_type"] for row in snap.issues.values()})
+    if issue_type and issue_type not in used:
+        print(f"note: no issue here has type '{issue_type}'"
+              + (f" (types in use: {', '.join(used)})" if used else ""), file=sys.stderr)
+
+
+def cmd_list(args, start: Path) -> int:
+    snap = Snapshot(connect(start))
+    statuses = statuses_arg(args)
+    note_unused_type(snap, args.type)
     ids = snap.select(statuses=statuses, include_closed=args.all, parent=args.parent,
                       issue_type=args.type, priority=parse_priority(args.priority),
                       labels=labels_arg(args.label), assignee=args.assignee,
@@ -290,7 +306,8 @@ def cmd_children(args, start: Path) -> int:
 
 def cmd_count(args, start: Path) -> int:
     snap = Snapshot(connect(start))
-    ids = snap.select(statuses=[s.strip() for s in args.status.split(",")] if args.status else None,
+    note_unused_type(snap, args.type)
+    ids = snap.select(statuses=statuses_arg(args),
                       include_closed=True, parent=args.parent, issue_type=args.type,
                       priority=parse_priority(args.priority), labels=labels_arg(args.label),
                       assignee=args.assignee)
@@ -1160,7 +1177,7 @@ def cmd_close(args, start: Path) -> int:
 def cmd_reopen(args, start: Path) -> int:
     writer = open_writer(args, start)
     for issue_id in args.ids:
-        writer.reopen(issue_id)
+        writer.reopen(issue_id, force=args.force)
     return report_issues(args, writer, args.ids, "Reopened")
 
 
@@ -1214,7 +1231,7 @@ def cmd_defer(args, start: Path) -> int:
     writer = open_writer(args, start)
     for issue_id in args.ids:
         if args.verb == "defer":
-            writer.defer(issue_id, args.until)
+            writer.defer(issue_id, args.until, force=args.force)
         else:
             writer.undefer(issue_id)
     return report_issues(args, writer, args.ids,
@@ -1719,6 +1736,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = writer_parser("reopen", "reopen issues")
     p.add_argument("ids", nargs="+")
+    p.add_argument("--force", action="store_true", help="also when another actor holds it")
     p.set_defaults(func=cmd_reopen)
 
     p = writer_parser("note", "append a line to an issue's notes")
@@ -1741,6 +1759,7 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("ids", nargs="+")
         if name == "defer":
             p.add_argument("--until")
+            p.add_argument("--force", action="store_true", help="also when another actor holds it")
         p.set_defaults(func=cmd_defer)
 
     p = writer_parser("delete", "delete issues permanently (--force)")

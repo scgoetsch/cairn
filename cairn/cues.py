@@ -9,8 +9,9 @@ to look up, so these are matched against what is about to be done: `cairn cue --
 `--editing PATH` prints the memories whose moment it is, and a session hook can call that.
 
 A pattern is a shell-style glob over one simple command: a line is split at ; && || | and
-newlines, quoted text stays an argument, here-document bodies are dropped, and leading
-assignments and wrappers (sudo, env, nohup, time, timeout N) are skipped, so prose about a
+newlines, quoted text stays an argument, here-document bodies and comments are dropped, and
+leading assignments, shell keywords (do, then, !, {) and wrappers with their options (sudo -u X,
+env, nohup, time, timeout N) are skipped, so prose about a
 command does not count as running it. The pattern must match from the command's name; more
 arguments may follow. Cues live in the body, like links: no table, and they travel with it.
 """
@@ -24,10 +25,15 @@ from typing import Dict, List, Mapping, Tuple
 
 CUE_RE = re.compile(r"\bwhen-([a-z]+)::`([^`\n]+)`")
 KINDS = ("running", "editing")
-_HEREDOC = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_]\w*)\1([^\n]*)\n.*?(?:^[ \t]*\2[ \t]*$|\Z)",
+_HEREDOC = re.compile(r"(?<!<)<<-?(?!<)\s*(['\"]?)([A-Za-z_]\w*)\1([^\n]*)\n.*?(?:^[ \t]*\2[ \t]*$|\Z)",
                       re.DOTALL | re.MULTILINE)
 _ASSIGN = re.compile(r"[A-Za-z_]\w*=")
 _WRAPPERS = {"sudo", "env", "nohup", "time", "command", "exec", "timeout"}
+_KEYWORDS = {"if", "then", "elif", "else", "while", "until", "do", "!", "{"}
+# Wrapper options whose value is the next word.
+_VALUED = {"sudo": {"-u", "-g", "-h", "-p", "-C", "-D", "-R", "-T", "-U", "-r", "-t", "--user", "--group"},
+           "env": {"-u", "-C", "--unset", "--chdir"}, "timeout": {"-k", "-s", "--kill-after", "--signal"},
+           "exec": {"-a"}, "time": {"-f", "-o"}}
 
 
 def cues_in(body: str) -> List[Tuple[str, str]]:
@@ -44,10 +50,34 @@ def problem(kind: str, pattern: str) -> str:
     return ""
 
 
+def _uncommented(text: str) -> str:
+    """The text without its shell comments: `#` where a word would start, outside quotes. An
+    apostrophe in one would otherwise read as an open quote and hide every command."""
+    out, quote, i = [], "", 0
+    while i < len(text):
+        c = text[i]
+        if c == "\\" and quote != "'":
+            out.append(text[i:i + 2])
+            i += 2
+            continue
+        if quote:
+            quote = "" if c == quote else quote
+        elif c in "'\"":
+            quote = c
+        elif c == "#" and (i == 0 or text[i - 1] in " \t\n;&|()"):
+            end = text.find("\n", i)
+            i = len(text) if end < 0 else end
+            continue
+        out.append(c)
+        i += 1
+    return "".join(out)
+
+
 def simple_commands(line: str) -> List[str]:
     """The simple commands of a shell line, words joined by one space. A line the shell would
     refuse (an open quote) has none."""
     line = _HEREDOC.sub(lambda m: m.group(3) + "\n", line).replace("\\\n", " ")
+    line = _uncommented(line)
     lexer = shlex.shlex(line.replace("\n", " ; "), posix=True, punctuation_chars=";&|()")
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -63,10 +93,13 @@ def simple_commands(line: str) -> List[str]:
             found[-1].append(word)
     out = []
     for command in found:
-        while command and (_ASSIGN.match(command[0]) or command[0] in _WRAPPERS):
+        while command and (_ASSIGN.match(command[0]) or command[0] in _WRAPPERS | _KEYWORDS):
             wrapper = command.pop(0)
-            while wrapper in _WRAPPERS and command and (
-                    command[0].startswith("-") or (wrapper == "timeout" and command[0][:1].isdigit())):
+            while wrapper in _WRAPPERS and command and command[0].startswith("-"):
+                option = command.pop(0)
+                if option in _VALUED.get(wrapper, ()) and command:
+                    command.pop(0)
+            if wrapper == "timeout" and command and command[0][:1].isdigit():
                 command.pop(0)
         if command:
             command[0] = command[0].rsplit("/", 1)[-1] or command[0]

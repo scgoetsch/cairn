@@ -239,6 +239,8 @@ followed 1.1.2. Pinned in `tests/test_writer.py` (`Bd14Test`). What changed for 
 
 - `update --assignee` over an issue in progress under another actor, and `close` of one, are
   refused (exit 1) without `--force`. An issue merely assigned is not protected.
+- Since 0.12.1 `update --status`, `--defer`, `defer` and `reopen` refuse such an issue too, which
+  up to 0.12.0 released the claim unasked (bd not measured), and `update --claim --force` takes it over.
 - `close` of a parent with an open child is refused without `--force`.
 - `update --notes` over different existing notes is refused without `--force`; `--notes ""` is
   refused, `--clear-notes` clears. `--notes` with `--append-notes` is refused.
@@ -619,8 +621,8 @@ Search needs somebody to think of searching. A memory can instead name its momen
     when-editing::`*.pml`              a file whose path or name matches
 
 `cairn cue --running COMMAND` and `cairn cue --editing PATH` print the memories whose moment it is
-(nothing, exit 0, when there is none), for a session hook to put in front of an agent. Quoted text
-and here-documents are not commands, so writing about a command does not set it off. `check` warns
+(nothing, exit 0, when there is none), for a session hook to put in front of an agent. Quoted text,
+comments and here-documents are not commands, so writing about a command does not set it off. `check` warns
 of a cue it does not know or that matches nearly everything. (Since 0.11.0.)
 
 ## Search, and memories gone stale

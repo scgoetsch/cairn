@@ -22,6 +22,20 @@ class MatchTest(unittest.TestCase):
         for command in ("git add -Av", "git add a.txt", "echo git add -A", "legit add -A", ""):
             self.assertFalse(self.hit(cue, running=command), command)
 
+    def test_a_command_is_found_behind_what_the_shell_puts_before_it(self):
+        cue = "when-running::`git add -A`"
+        for command in ("for d in a b; do git add -A; done", "if true; then git add -A; fi",
+                        "! git add -A", "{ git add -A; }", "while git add -A; do :; done",
+                        "sudo -u root git add -A", "env -u X A=1 git add -A",
+                        "timeout -k 5 60 git add -A", "timeout -s TERM 60 git add -A",
+                        "# don't panic\ngit add -A", "ls # it's fine\ngit add -A",
+                        "grep a <<<foo\ngit add -A", "echo a#b $# ; git add -A",
+                        'echo "# it\'s" && git add -A'):
+            self.assertTrue(self.hit(cue, running=command), command)
+        for command in ("# git add -A", "ls # x; git add -A", "ls # then\n# git add -A",
+                        "echo do git add -A", "echo '# x\ngit add -A'"):
+            self.assertFalse(self.hit(cue, running=command), command)
+
     def test_prose_about_a_command_is_not_running_it(self):
         cue = "when-running::`git add -A`"
         for command in ('git commit -m "never git add -A; use paths"', "echo 'x; git add -A'",
