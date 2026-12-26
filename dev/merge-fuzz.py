@@ -1,17 +1,16 @@
 #!/usr/bin/env python3
 """Random writes on two clones of a real store, then `git pull` and `cairn merge` (workspace-d3ct.1).
 
-Each trial: a bare origin and two clones seeded with the four files of a real checkout's store,
-a few random writes on each clone (over a handful of shared issues, so they overlap), a commit
-on each, a merge on clone b. The expected outcome is worked out from three snapshots (the store before
-the writes, and each clone's after), not from the merge code: a conflict whenever both clones
-moved one field of one issue off the base to different values (claims included), both made a
-new issue under one id (both added a child to one parent), both rewrote one memory key
-differently, or one deleted an issue the other changed. Then:
+Each trial: a bare origin and two clones seeded with the four files of a real checkout's store; then
+one to three rounds. A round: a few random writes on each clone (over a handful of shared issues, so
+they overlap), a commit on each, one side pushes, the other pulls (merge or rebase) and runs `cairn
+merge`. `predict` works the outcome out from three snapshots (the store at the last common commit and
+each clone's now), not from the merge code: the joined value of every field, or that it is contested.
 
-  expected clean  -> the merge succeeds, every write of both clones is in the result, and after
-                     b pushes and a pulls and syncs, both clones export the same four files;
-  expected refused -> the merge exits 2 and the store and the conflicted files are untouched.
+  predicted clean   -> the merge succeeds, sometimes after an abort and a rerun; the merged store holds
+                       exactly the predicted issues and memories; and after a push, a pull and a sync
+                       both clones export the same files;
+  predicted refused -> the merge exits 2, and the store and the conflicted files are untouched.
 
     python3 dev/merge-fuzz.py /path/to/checkout [trials] [seed]
 """
@@ -78,213 +77,212 @@ def setup(tmp: Path, source: Path):
     return a, b
 
 
-def random_writes(rng, clone, actor, targets, parents, keys, log):
-    """Apply 1-5 writes; record what each changed in `log` (a list of (kind, target, value))."""
+def random_writes(rng, clone, actor, targets, parents, keys):
+    a = ["--actor", actor]
     for _ in range(rng.randint(1, 5)):
-        op = rng.choice(["create", "child", "title", "priority", "claim", "note", "label", "comment",
-                         "remember", "verify", "close", "reopen", "delete"])
-        t = rng.choice(targets)
-        a = ["--actor", actor]
-        if op == "create":
-            iid = cairn(clone, "create", "--silent", "--title", f"new {actor} {rng.random():.6f}", *a).stdout.strip()
-            log.append(("created", iid, None))
-        elif op == "child":
-            p = rng.choice(parents)
-            r = cairn(clone, "create", "--silent", "--title", f"child {actor}", "--parent", p, *a, ok=False)
-            if r.returncode == 0:                         # the parent may have been deleted
-                log.append(("child", p, r.stdout.strip()))
-        elif op == "title":
-            v = f"title by {actor} {rng.randint(0, 2)}"
-            if cairn(clone, "update", t, "--title", v, *a, ok=False).returncode == 0:
-                log.append(("field", t, ("title", v)))
-        elif op == "priority":
-            v = rng.randint(0, 4)
-            if cairn(clone, "update", t, "-p", str(v), *a, ok=False).returncode == 0:
-                log.append(("field", t, ("priority", v)))
-        elif op == "claim":
-            if cairn(clone, "update", t, "--assignee", actor, "--force", *a, ok=False).returncode == 0:
-                log.append(("field", t, ("assignee", actor)))
-        elif op == "note":
-            if cairn(clone, "note", t, f"note by {actor}", *a, ok=False).returncode == 0:
-                log.append(("note", t, f"note by {actor}"))
-        elif op == "label":
-            lab = f"l{rng.randint(0, 3)}"
-            if cairn(clone, "update", t, "--add-label", lab, *a, ok=False).returncode == 0:
-                log.append(("label", t, lab))
-        elif op == "comment":
-            txt = f"comment by {actor} {rng.random():.6f}"
-            if cairn(clone, "comment", t, txt, *a, ok=False).returncode == 0:
-                log.append(("comment", t, txt))
-        elif op == "remember":
-            k = rng.choice(keys)
-            v = f"body for {k} by {actor} {rng.randint(0, 1)}"
-            if cairn(clone, "remember", "--key", k, "--force", v, *a, ok=False).returncode == 0:
-                log.append(("memory", k, v))
-        elif op == "verify":                              # an event only: never a conflict
-            cairn(clone, "verify", rng.choice(keys), *a, ok=False)
-        elif op == "reopen":
-            cairn(clone, "reopen", t, "--force", *a, ok=False)
-        elif op == "close":
-            if cairn(clone, "close", t, "--force", *a, ok=False).returncode == 0:
-                log.append(("field", t, ("status", "closed")))
-        elif op == "delete" and rng.random() < 0.3:
-            if cairn(clone, "delete", t, "--force", *a, ok=False).returncode == 0:
-                log.append(("deleted", t, None))
-                targets.remove(t)
-                if not targets:
-                    return
+        t, other = rng.choice(targets), rng.choice(targets)
+        label, key = f"l{rng.randint(0, 3)}", rng.choice(keys)
+        argv = rng.choice([
+            ("create", "--silent", "--title", f"new {actor} {rng.random():.6f}"),
+            ("create", "--silent", "--title", f"child {actor}", "--parent", rng.choice(parents)),
+            ("update", t, "--title", f"title by {actor} {rng.randint(0, 2)}"),
+            ("update", t, "-p", str(rng.randint(0, 4))),
+            ("update", t, "--claim"),
+            ("unclaim", t),
+            ("update", t, "--assignee", actor, "--force"),
+            ("note", t, f"note by {actor} {rng.random():.6f}"),
+            ("note", t, f"note by {actor} {rng.random():.6f}"),
+            ("update", t, "--notes", f"replaced by {actor}", "--force"),
+            ("update", t, "--add-label", label),
+            ("update", t, "--remove-label", label),
+            ("comment", t, f"comment by {actor} {rng.random():.6f}"),
+            ("dep", "add", t, other),
+            ("dep", "remove", t, other),
+            ("defer", t, "--until", f"20{rng.randint(80, 82)}-01-01", "--force"),
+            ("remember", "--key", key, "--force", f"body for {key} by {actor} {rng.randint(0, 1)}"),
+            ("verify", key),
+            ("forget", key),
+            ("close", t, "--force"),
+            ("reopen", t, "--force"),
+            ("delete", t, "--force") if rng.random() < 0.4 else ("verify", key),
+        ])
+        cairn(clone, *argv, *a, ok=False)               # a refused write is no write
 
 
-def expected_conflict(la, lb) -> bool:
-    def final(log, kind):
-        out = {}
-        for k, t, v in log:
-            if k == kind:
-                out[(t, v[0]) if kind == "field" else t] = v[1] if kind == "field" else v
-        return out
-    fa, fb = final(la, "field"), final(lb, "field")
-    if any(k in fb and fb[k] != v for k, v in fa.items()):
-        return True
-    if {t for k, t, _ in la if k == "child"} & {t for k, t, _ in lb if k == "child"}:
-        return True
-    ma, mb = final(la, "memory"), final(lb, "memory")
-    if any(k in mb and mb[k] != v for k, v in ma.items()):
-        return True
-    da = {t for k, t, _ in la if k == "deleted"}
-    db = {t for k, t, _ in lb if k == "deleted"}
-    touched_a = {t for k, t, _ in la if k not in ("deleted", "created", "child", "memory")}
-    touched_b = {t for k, t, _ in lb if k not in ("deleted", "created", "child", "memory")}
-    return bool((da & touched_b) | (db & touched_a))
+DERIVED = ("dependency_count", "dependent_count", "comment_count")
+GROUP = ("status", "closed_at", "close_reason", "defer_until")
 
 
 def snapshot(clone):
     rows = [json.loads(l) for l in cairn(clone, "export", "--all").stdout.splitlines() if l]
-    return ({r["id"]: r for r in rows if r.get("_type") == "issue"},
-            {r["key"]: r["value"] for r in rows if r.get("_type") == "memory"})
+    issues = {}
+    for r in rows:
+        if r.get("_type") == "issue":
+            issues[r["id"]] = {k: v for k, v in r.items() if k not in DERIVED}
+    return issues, {r["key"]: r["value"] for r in rows if r.get("_type") == "memory"}
 
 
-PLAIN = ("title", "description", "priority", "issue_type", "assignee", "defer_until", "started_at")
+def deps(row):
+    return {(d["depends_on_id"], d["type"]) for d in row.get("dependencies") or []}
 
 
-def snapshot_conflict(base, fa, fb) -> list:
-    """Three-way conflicts from the three snapshots alone: a value both sides moved off the base
-    to different places; a delete against a change; one id two different new rows; one memory
-    key rewritten differently or forgotten against a rewrite. Notes: a conflict only when one
-    side did not just append."""
-    (bi, bm), (ai, am), (ci, cm) = base, fa, fb
-    out = []
-    for iid in set(bi) | set(ai) | set(ci):
-        b, a, c = bi.get(iid), ai.get(iid), ci.get(iid)
-        if b is None:
-            if a is not None and c is not None and a != c:
-                out.append(("same id", iid))
-            continue
-        if (a is None) != (c is None):
-            survivor = a if c is None else c
-            if survivor != b:
-                out.append(("delete vs change", iid))
-            continue
-        if a is None:
-            continue
-        for f in PLAIN:
-            if a.get(f) != b.get(f) and c.get(f) != b.get(f) and a.get(f) != c.get(f):
-                out.append((f, iid))
-        g = lambda r: (r.get("status"), r.get("closed_at"), r.get("close_reason"))
-        if g(a) != g(b) and g(c) != g(b) and g(a) != g(c):
-            out.append(("status", iid))
-        nb, na, nc = (b.get("notes") or ""), (a.get("notes") or ""), (c.get("notes") or "")
-        if na != nb and nc != nb and na != nc and not (na.startswith(nb) and nc.startswith(nb)):
-            out.append(("notes", iid))
-    for k in set(bm) | set(am) | set(cm):
-        b, a, c = bm.get(k), am.get(k), cm.get(k)
-        if a != b and c != b and a != c:
-            out.append(("memory", k))
+def flat(row):
+    """An issue as comparable parts: plain values, and sets for what has no order."""
+    out = {k: v for k, v in row.items() if k not in ("labels", "comments", "dependencies", "updated_at") + GROUP}
+    out["group"] = tuple(row.get(k) for k in GROUP)
+    out["labels"], out["deps"] = set(row.get("labels") or []), deps(row)
+    out["comments"] = {c["id"]: c["text"] for c in row.get("comments") or []}
     return out
 
 
-def present(clone, la, lb) -> list:
-    """Writes of either side missing from the merged store."""
-    missing = []
-    issues = {r["id"]: r for r in json.loads(cairn(clone, "list", "--all", "--json", "-n", "0").stdout)}
-    mems = json.loads(cairn(clone, "memories", "--json").stdout)
-    deleted = {t for log in (la, lb) for k, t, _ in log if k == "deleted"}
-    for log in (la, lb):
-        for k, t, v in log:
-            if t in deleted and k != "memory":
-                continue
-            if k == "created" and t not in issues:
-                missing.append(("created", t))
-            elif k == "child" and v not in issues:
-                missing.append(("child", v))
-            elif k in ("note", "comment", "label") and t in issues:
-                full = json.loads(cairn(clone, "show", t, "--json").stdout)[0]
-                if k == "note" and v not in (full.get("notes") or ""):
-                    missing.append((k, t, v))
-                if k == "comment" and v not in [c["text"] for c in full.get("comments") or []]:
-                    missing.append((k, t, v))
-                if k == "label" and v not in (full.get("labels") or []):
-                    missing.append((k, t, v))
-            elif k == "memory" and t not in mems:
-                missing.append((k, t))
-    return missing
+def predict(base, ours, theirs):
+    """(contested, issues, memories): `ours` is git's HEAD side, whose notes come first."""
+    (bi, bm), (hi, hm), (oi, om) = base, ours, theirs
+    contested, issues, mems = [], {}, {}
+    for iid in bi.keys() | hi.keys() | oi.keys():
+        b, h, o = (flat(x[iid]) if iid in x else None for x in (bi, hi, oi))
+        if b is None:
+            if h and o and h != o:
+                contested.append(("same id", iid))
+            issues[iid] = h or o
+            continue
+        if h is None and o is None:
+            continue
+        if h is None or o is None:
+            row, there = (o, oi) if h is None else (h, hi)
+            if {**row, "deps": 0} != {**b, "deps": 0} or row["deps"] != {d for d in b["deps"] if d[0] in there}:
+                contested.append(("delete against change", iid))
+            continue
+        row = {}
+        for k in b.keys() | h.keys() | o.keys():
+            vb, vh, vo = b.get(k), h.get(k), o.get(k)
+            if k in ("labels", "deps"):
+                row[k] = (vh & vo) | (vh - vb) | (vo - vb)
+            elif k == "comments":
+                row[k] = {**vh, **vo}
+            elif vh == vo or vo == vb:
+                row[k] = vh
+            elif vh == vb:
+                row[k] = vo
+            elif k == "notes" and all(v and (not vb or v.startswith(vb + "\n")) for v in (vh, vo)):
+                row[k] = vh + (vo[len(vb):] if vb else "\n" + vo)
+            else:
+                contested.append((k, iid))
+        issues[iid] = {k: v for k, v in row.items() if v is not None}
+    for iid, row in issues.items():
+        contested += [("link to a deleted issue", iid) for d in (row or {}).get("deps", ()) if d[0] not in issues]
+    for k in bm.keys() | hm.keys() | om.keys():
+        b, h, o = bm.get(k), hm.get(k), om.get(k)
+        if h != o and h != b and o != b:
+            contested.append(("memory", k))
+        mems[k] = h if o == b or h == o else o
+    if not contested and (loop(issues) or any(sum(t == "parent-child" for _, t in r["deps"]) > 1
+                                              for r in issues.values())):
+        contested.append(("graph", "a loop or two parents"))
+    return contested, issues, {k: v for k, v in mems.items() if v is not None}
 
 
-def trial(n, rng, source):
+def loop(issues) -> bool:
+    edges = {i: [t for t, kind in r["deps"] if kind in ("blocks", "parent-child")] for i, r in issues.items()}
+    state = {}
+    for start in edges:
+        stack = [(start, iter(edges[start]))]
+        if state.get(start):
+            continue
+        state[start] = 1
+        while stack:
+            node, it = stack[-1]
+            nxt = next(it, None)
+            if nxt is None:
+                state[node] = 2
+                stack.pop()
+            elif state.get(nxt) == 1:
+                return True
+            elif not state.get(nxt) and nxt in edges:
+                state[nxt] = 1
+                stack.append((nxt, iter(edges[nxt])))
+    return False
+
+
+def step(b, op):
+    return run(b, "git", "-c", "core.editor=true", op, "--continue", ok=False)
+
+
+def one_round(rng, a, b, targets, parents, keys):
+    """a pushes, b pulls and merges. The verdict, and whether the two go on from one commit."""
+    base = snapshot(a)
+    random_writes(rng, a, "alice", targets, parents, keys)
+    random_writes(rng, b, "bob", targets, parents, keys)
+    sa, sb = snapshot(a), snapshot(b)
+    had_errors = any(cairn(c, "check", ok=False).returncode for c in (a, b))
+    commit(a, "a")
+    run(a, "git", "push", "-q", "origin", "main")
+    commit(b, "b")
+    op = rng.choice(["merge", "rebase"])
+    pull = ["git", "pull", "-q", "--rebase" if op == "rebase" else "--no-rebase", "origin", "main"]
+    # HEAD is b's branch in a merge and a's commit in a rebase
+    contested, issues, mems = predict(base, *((sb, sa) if op == "merge" else (sa, sb)))
+    if run(b, *pull, ok=False).returncode == 0:
+        return "git joined them itself (one side wrote nothing)" if sa == base or sb == base else \
+            "GIT JOINED TWO WRITERS", False
+    db = (b / ".cairn" / "cairn.db").read_bytes()
+    unmerged = run(b, "git", "ls-files", "-u").stdout
+    m = cairn(b, "merge", ok=False)
+    said = " | ".join(m.stderr.strip().splitlines())[:600]
+    if (b / ".cairn" / "cairn.db").read_bytes() != db:
+        return "THE STORE CHANGED BEFORE THE COMMIT", False
+    if m.returncode == 2:
+        if not contested:
+            return f"REFUSED UNEXPECTEDLY: {said}", False
+        return ("refused" if run(b, "git", "ls-files", "-u").stdout == unmerged else
+                "REFUSED BUT THE FILES CHANGED"), False
+    if m.returncode != 0:
+        return f"ERROR: {m.returncode} {said}", False
+    if contested:
+        return f"MERGED A CONFLICT: {contested}", False
+    again = ""
+    if rng.random() < 0.3:
+        run(b, "git", op, "--abort")
+        if snapshot(b) != sb or not cairn(b, "sync", "--status").stdout.startswith("equal"):
+            return "ABORT LEFT SOMETHING", False
+        run(b, *pull, ok=False)
+        cairn(b, "merge")
+        again = ", after an abort"
+    while step(b, op).returncode != 0:
+        cairn(b, "merge")
+    cairn(b, "sync")
+    got_issues, got_mems = snapshot(b)
+    got = {i: flat(r) for i, r in got_issues.items()}
+    if got != issues or got_mems != mems:
+        wrong = [(i, k, (got.get(i) or {}).get(k), (issues.get(i) or {}).get(k)) for i in got.keys() | issues.keys()
+                 for k in (got.get(i) or {}).keys() | (issues.get(i) or {}).keys()
+                 if (got.get(i) or {}).get(k) != (issues.get(i) or {}).get(k)][:3]
+        return f"NOT THE PREDICTED STORE: {op} {wrong or 'memories'}", False
+    run(b, "git", "push", "-q", "origin", "main")
+    run(a, "git", "pull", "-q", "--no-rebase", "origin", "main")
+    cairn(a, "sync")
+    for argv in (("export", "--all"), ("export", "--events"), ("export", "--allocator")):
+        if cairn(a, *argv).stdout != cairn(b, *argv).stdout:
+            return f"CLONES DIFFER: {argv}", False
+    if not had_errors and cairn(b, "check", ok=False).returncode != 0:
+        return "CHECK FAILS", False
+    return f"joined as predicted ({op}{again})", True
+
+
+def trial(rng, source):
+    out = []
     with tempfile.TemporaryDirectory(prefix="cairn-fuzz-") as tmpd:
-        tmp = Path(tmpd)
-        a, b = setup(tmp, source)
+        a, b = setup(Path(tmpd), source)
         live = [r["id"] for r in json.loads(cairn(a, "list", "--json", "-n", "0").stdout)]
-        targets = rng.sample(live, 4)
-        parents = rng.sample(live, 2)
-        keys = rng.sample(sorted(json.loads(cairn(a, "memories", "--json").stdout)
-                                 .keys() - {"schema_version"}), 2) + ["fresh-key"]
-        la, lb = [], []
-        base = snapshot(a)
-        random_writes(rng, a, "alice", list(targets), parents, keys, la)
-        fa = snapshot(a)
-        commit(a, "a")
-        run(a, "git", "push", "-q", "origin", "main")
-        random_writes(rng, b, "bob", list(targets), parents, keys, lb)
-        fb = snapshot(b)
-        commit(b, "b")
-        rebase = rng.random() < 0.5
-        p = run(b, "git", "pull", "-q", "--rebase" if rebase else "--no-rebase", "origin", "main", ok=False)
-        expected = snapshot_conflict(base, fa, fb)
-        want_conflict = bool(expected)
-        if p.returncode == 0:
-            return ("git merged cleanly (no store conflict)", want_conflict)
-        db_before = (b / ".cairn" / "cairn.db").read_bytes()
-        m = cairn(b, "merge", ok=False)
-        if m.returncode == 2:
-            same = (b / ".cairn" / "cairn.db").read_bytes() == db_before
-            verdict = "refused" + ("" if same else " BUT THE STORE CHANGED")
-            return (verdict if want_conflict else "REFUSED UNEXPECTEDLY: " + " | ".join(m.stderr.strip().splitlines())[:600], want_conflict)
-        if m.returncode != 0:
-            return (f"ERROR {m.returncode}: " + " | ".join(m.stderr.strip().splitlines())[:600], want_conflict)
-        if want_conflict:
-            return (f"MERGED A CONFLICT: expected {expected}; a={la} b={lb}", want_conflict)
-        miss = present(b, la, lb)
-        if miss:
-            return (f"LOST WRITES: {miss}", want_conflict)
-        if rebase:
-            while True:
-                c = run(b, "git", "-c", "core.editor=true", "rebase", "--continue", ok=False)
-                if c.returncode == 0:
-                    break
-                if cairn(b, "merge", ok=False).returncode != 0:
-                    return ("REBASE STEP NOT MERGEABLE", want_conflict)
-        else:
-            run(b, "git", "commit", "-q", "--no-edit")
-        run(b, "git", "push", "-q", "origin", "main")
-        run(a, "git", "pull", "-q", "--no-rebase", "origin", "main")
-        cairn(a, "sync")
-        for argv in (("export", "--all"), ("export", "--events"), ("export", "--allocator")):
-            if cairn(a, *argv).stdout != cairn(b, *argv).stdout:
-                return (f"CLONES DIFFER after sync: {argv}", want_conflict)
-        chk = cairn(b, "check", ok=False)
-        if chk.returncode != 0:
-            return (f"CHECK FAILS: {chk.stdout[-300:]}", want_conflict)
-        return ("merged, converged" + (" (rebase)" if rebase else " (merge)"), want_conflict)
+        keys = rng.sample(sorted(json.loads(cairn(a, "memories", "--json").stdout).keys() - {"schema_version"}), 2)
+        args = rng.sample(live, 4), rng.sample(live, 2), [*keys, "fresh-key"]
+        for _ in range(rng.randint(1, 3)):
+            verdict, go_on = one_round(rng, a, b, *args)
+            out.append(verdict)
+            if not go_on:
+                break
+            a, b = b, a
+    return out
 
 
 def main():
@@ -292,15 +290,14 @@ def main():
     trials = int(sys.argv[2]) if len(sys.argv) > 2 else 20
     seed = int(sys.argv[3]) if len(sys.argv) > 3 else 1
     rng = random.Random(seed)
-    tally = {}
-    bad = 0
+    tally, bad = {}, 0
     for n in range(trials):
-        verdict, _want = trial(n, rng, source)
-        key = verdict.split(":")[0]
-        tally[key] = tally.get(key, 0) + 1
-        if verdict.isupper() or verdict.split(":")[0].isupper() or "BUT" in verdict:
-            bad += 1
-            print(f"trial {n}: {verdict}")
+        for verdict in trial(rng, source):
+            key = verdict.split(":")[0]
+            tally[key] = tally.get(key, 0) + 1
+            if key.isupper():
+                bad += 1
+                print(f"trial {n}: {verdict}", flush=True)
     for k, v in sorted(tally.items()):
         print(f"  {v:3d}  {k}")
     print(f"{trials} trials, seed {seed}: {bad} bad")

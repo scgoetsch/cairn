@@ -29,7 +29,7 @@ from .importer import ENV_PREFIXES, SourceError, build_store, build_writable, re
 from .queries import (LINKED_OMITS, allocator_seed, Snapshot, check, events_lines, export_lines,
                       history_events, memories, recall, stats)
 from .store import (GITIGNORE, SCHEMA_VERSION, STORE_DIRNAME, StoreError, db_path, find_store_dir,
-                    get_meta, init_store, load_config, migrate, open_db, open_writable)
+                    get_meta, init_store, load_config, migrate, nearest_store_dir, open_db, open_writable)
 from .writer import WriteConflict, WriteRefused, Writer
 
 GLYPH = {"open": "○", "in_progress": "◐", "blocked": "●", "closed": "✓", "deferred": "❄"}
@@ -928,6 +928,17 @@ def cmd_sync(args, start: Path) -> int:
 
 def cmd_merge(args, start: Path) -> int:
     store = store_dir_or_fail(start)
+    if args.staged:
+        ok = mergemod.staged_by_merge(store)
+        if args.json:
+            emit_json({"staged": ok})
+        elif not ok:
+            print(f"{PROG}: the staged store files are not what `cairn merge` staged for a git "
+                  "operation under way here", file=sys.stderr)
+        return 0 if ok else 1
+    if not os.environ.get("CAIRN_DIR") and store != nearest_store_dir(start):
+        raise Refused(f"this worktree shares the store at {store}, which already holds both sides' "
+                      "writes: regenerate the files from it (tools/refresh-beads-exports.sh) instead")
     try:
         result = mergemod.run_merge(store, keep=args.keep, dry_run=args.dry_run,
                                     hot_path=store.parent / ".claude" / "memory-hot.txt")
@@ -944,24 +955,26 @@ def cmd_merge(args, start: Path) -> int:
                   "rest need one side changed by hand after aborting the git operation.", file=sys.stderr)
         return 2
     except StoreError as exc:
+        if args.json:
+            emit_json({"merged": False, "error": str(exc), "conflicts": []})
+            return 2
         raise Refused(str(exc)) from exc
     if args.json:
         emit_json({"merged": result.applied or args.dry_run, "operation": result.operation,
                    "mine": result.mine, "events_added": result.added_events,
-                   "kept": result.kept, "backup": str(result.backup) if result.backup else None,
+                   "kept": result.kept,
                    "warnings": list(result.warnings), "dry_run": args.dry_run})
         return 0
     what = "Would merge" if args.dry_run else "Merged"
-    print(f"{what} ({result.operation}; this store was {result.mine}): "
-          f"{result.added_events} events from the other side"
-          + (f"; the old database is {result.backup}" if result.backup else ""))
+    print(f"{what} ({result.operation}; mine is {result.mine}): "
+          f"{result.added_events} events from the other side")
     for k in result.kept:
         print(f"  kept {k}")
     for w in result.warnings:
         print(f"⚠ {w}")
     if result.applied:
-        print("The four store files are written and staged; continue the git operation "
-              "(git merge --continue / git rebase --continue).")
+        print(f"The four store files are written and staged. Finish with git {result.operation} "
+              "--continue, then run `cairn sync`: the store itself is unchanged until then.")
     return 0
 
 
@@ -1824,6 +1837,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="settle contested plain issue fields (and the status group) with this "
                         "side's value; never id collisions, deletes, memory bodies or notes")
     p.add_argument("--dry-run", action="store_true", help="check and report; write nothing")
+    p.add_argument("--staged", action="store_true",
+                   help="only ask whether the staged store files are the ones `cairn merge` staged "
+                        "for the git operation under way (exit 0) or not (1); for a pre-commit hook")
     p.set_defaults(func=cmd_merge)
 
     p = writer_parser("verify", "record that a memory was checked and still holds")

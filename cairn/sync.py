@@ -13,7 +13,7 @@ Comparing the store's lines with the file's gives one of:
   behind    the files have events the store does not (a pull, or another clone's push): the
             store is rebuilt from the files, which hold everything it has (`cairn sync`)
   diverged  neither is a prefix of the other: two clones wrote. Refused here; `cairn merge`
-            joins them during the git merge or rebase that met them (since 0.13.0). The other
+            joins their files during the git merge or rebase that met them (since 0.13.0). Each
             clone then finds its history inside the merged file and is behind (merged_in).
 
 While the store is behind or diverged every write is refused, so nobody claims work another
@@ -30,6 +30,7 @@ import sqlite3
 import subprocess
 import tempfile
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -115,25 +116,12 @@ def relation(store: List[str], tracked: List[str]) -> str:
 
 
 def merged_in(store: List[str], tracked: List[str]) -> bool:
-    """The other clone after `cairn merge` (since 0.13.0): the file is this store's history with
-    the merging clone's lines inserted at the fork, i.e. the common prefix, other lines, then this
-    store's own suffix byte for byte as one block, then anything appended since. A changed or
-    dropped line of this store's, or its suffix split up, is still diverged (an id-set test is what
-    workspace-7m8.21 rejected: an edited line keeps its id)."""
-    p = 0
-    for a, b in zip(store, tracked):
-        if a != b:
-            break
-        p += 1
-    rest = store[p:]
-    if not rest or len(tracked) < len(store):
-        return False
-    first, own = rest[0], set(store)
-    for q in range(p + 1, len(tracked) - len(rest) + 1):
-        if tracked[q] == first and tracked[q:q + len(rest)] == rest:
-            # what was inserted is the other clone's: none of it is a line of this store's
-            return not any(line in own for line in tracked[p:q])
-    return False
+    """After `cairn merge` (since 0.13.0): every line of this store's history is in the file, byte
+    for byte, with other clones' lines around it. Their order may differ, because each merge puts
+    the merging clone's lines first. A changed or dropped line of this store's is still diverged:
+    lines are compared, not ids (an id-set test is what workspace-7m8.21 rejected, since an edited
+    line keeps its id)."""
+    return len(tracked) > len(store) and set(store) <= set(tracked)
 
 
 def _line_at(conn: sqlite3.Connection, index: int) -> Optional[str]:
@@ -152,13 +140,45 @@ def merging(store_dir: Path) -> bool:
     return out.returncode == 0
 
 
+def uncommitted_merge(store_dir: Path) -> Optional[str]:
+    """The git operation whose result is in the files and not in a commit yet, else None. Until
+    the commit exists `git merge --abort` can take the files back, so the store must not follow
+    them. In a rebase, files that HEAD holds can still be taken back when they join two clones."""
+    def git(*args: str) -> Optional[str]:
+        try:
+            out = subprocess.run(["git", "-C", str(store_dir.parent), *args], capture_output=True,
+                                 text=True, timeout=30)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return out.stdout if out.returncode == 0 else None
+    name = next((n for ref, n in (("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"))
+                 if git("rev-parse", "-q", "--verify", ref)), None)
+    gitdir = (git("rev-parse", "--absolute-git-dir") or "").strip()
+    if gitdir and any((Path(gitdir) / d).is_dir() for d in ("rebase-merge", "rebase-apply")):
+        name = "rebase"
+    if name is None:
+        return None
+    tracked = file_lines(exports_dir(store_dir) / EVENTS)
+    if committed_lines(store_dir, "HEAD") != tracked:
+        return name
+    if name == "rebase" and db_path(store_dir).is_file():
+        conn = open_db(db_path(store_dir))
+        try:
+            store = events_lines(conn)
+        finally:
+            conn.close()
+        if tracked[:len(store)] != store:
+            return name
+    return None
+
+
 def committed_lines(store_dir: Path, ref: str) -> Optional[List[str]]:
     """The events file as `ref` committed it: at the store directory's path (since 0.7.0) or,
     in a commit from before the move, at `.beads/`."""
     for where in (store_dir.name, EXPORTS_DIRNAME):
         try:
             out = subprocess.run(["git", "-C", str(store_dir.parent), "show",
-                                  f"{ref}:{where}/{EVENTS}"],
+                                  f"{ref}:./{where}/{EVENTS}"],
                                  capture_output=True, text=True, timeout=30)
         except (OSError, subprocess.SubprocessError):
             return None
@@ -179,6 +199,12 @@ def merge_holds_nothing_new(conn: sqlite3.Connection, store_dir: Path) -> bool:
     for ref in ("HEAD", "MERGE_HEAD"):
         lines = committed_lines(store_dir, ref)
         if lines is None:
+            # No history there: a commit from before the store, or one that could not be read.
+            # Only the first has no issues file either.
+            if any(subprocess.run(["git", "-C", str(store_dir.parent), "cat-file", "-e",
+                                   f"{ref}:./{where}/{ISSUES}"], capture_output=True).returncode == 0
+                   for where in (store_dir.name, EXPORTS_DIRNAME)):
+                return False
             continue
         if store[:len(lines)] != lines:
             return False
@@ -338,6 +364,10 @@ def full_state(conn: sqlite3.Connection, store_dir: Path) -> Tuple[str, str]:
 def stale_message(state: str, store_dir: Path) -> str:
     where = exports_dir(store_dir)
     if state == BEHIND:
+        op = uncommitted_merge(store_dir)
+        if op:
+            return (f"a git {op} is under way and {where}/{EVENTS} is ahead of the store: finish it "
+                    "(or abort it), then run `cairn sync`")
         return (f"the store is behind {where}/{EVENTS} (another clone's work came in with git): "
                 "run `cairn sync` to bring it up to the files")
     return (f"the store and {where}/{EVENTS} have both moved on (two clones wrote): `cairn sync` "
@@ -413,8 +443,10 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
                          "join the two clones' stores (not a regeneration of the files from this store)")
     path = db_path(store_dir)
     if path.is_file():
+        judged = os.stat(path).st_ino
         conn = open_db(path)
         try:
+            count = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
             state, detail = full_state(conn, store_dir)
         finally:
             conn.close()
@@ -422,8 +454,10 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
             raise StoreError(f"{detail}; {stale_message(DIVERGED, store_dir)}")
         if state != BEHIND:
             return SyncResult(state, detail)
+        if uncommitted_merge(store_dir):
+            raise StoreError(stale_message(BEHIND, store_dir))
     else:
-        state, detail = BEHIND, "no store database here yet (a fresh clone)"
+        state, detail, judged, count = BEHIND, "no store database here yet (a fresh clone)", 0, 0
     # A store moved from bd without an interactions log has no history until its first cairn
     # write, so no events.jsonl yet: the rows and the allocator are then the whole state.
     if not (beads / ISSUES).is_file():
@@ -435,14 +469,14 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
             for name in (ISSUES, MEMORIES):
                 for line in file_lines(beads / name):
                     out.write(line + "\n")
-        fresh = store_dir / f"{DB_FILENAME}.sync-{os.getpid()}"
+        fresh = store_dir / f"{DB_FILENAME}.sync-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         seed = beads / ALLOCATOR
         report = build_writable(fresh, source, prefix, seed_path=seed if seed.is_file() else None,
                        events_path=beads / EVENTS if (beads / EVENTS).is_file() else None,
                        hot_path=hot_path if hot_path and hot_path.is_file() else None,
                        extra_prefixes=load_config(store_dir).get("issue_prefixes", []))
         try:
-            backup = _swap_in(path, fresh)
+            backup = _swap_in(path, fresh, judged, count)
         finally:
             for leftover in (fresh, Path(f"{fresh}-wal"), Path(f"{fresh}-shm")):
                 if leftover.exists():
@@ -450,24 +484,26 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
     return SyncResult(state, detail, rebuilt=True, backup=backup, warnings=tuple(report.warnings))
 
 
-def _swap_in(path: Path, fresh: Path, *, expect_events: Optional[int] = None,
-             label: str = "sync") -> Optional[Path]:
+def _swap_in(path: Path, fresh: Path, judged: int, events: int) -> Optional[Path]:
     """Replace the database at `path` with `fresh`, holding the old store's write lock so no
-    write lands in between; the old file (and its -wal) is kept beside it. A writer that was
-    already waiting on the old file finds it replaced and refuses (Writer.transaction)."""
+    write lands in between; the old file (and its -wal) is kept beside it. `judged` and `events`
+    are the inode and the number of events of the store that was found behind: another one, or one
+    written to since, is not replaced. A writer that was already waiting on the old file finds it
+    replaced and refuses (Writer.transaction)."""
     if not path.exists():
         os.link(fresh, path)
         return None
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    backup = path.with_name(f"{path.name}.before-{label}-{stamp}")
+    backup = path.with_name(f"{path.name}.before-sync-{stamp}")
+    if backup.exists():
+        backup = backup.with_name(f"{backup.name}-{uuid.uuid4().hex[:8]}")
     conn = open_writable(path)
     try:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        count = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
         conn.execute("BEGIN IMMEDIATE")
-        if conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] != count or (
-                expect_events is not None and count != expect_events):
-            raise StoreError(f"a write landed while the store was being rebuilt; run `cairn {label}` again")
+        if (os.stat(path).st_ino != judged
+                or conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] != events):
+            raise StoreError("a write landed while the store was being rebuilt; run `cairn sync` again")
         os.replace(path, backup)
         for suffix in ("-wal", "-shm"):
             side = Path(f"{path}{suffix}")

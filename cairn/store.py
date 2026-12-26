@@ -166,12 +166,14 @@ def find_store_dir(start: Optional[Path] = None,
     override = env.get("CAIRN_DIR")
     if override:
         return Path(override)
-    here = (start or Path.cwd()).resolve()
-    for candidate in (here, *here.parents):
-        store = candidate / STORE_DIRNAME
-        if store.is_dir():
-            return follow_redirect(store)
-    return None
+    store = nearest_store_dir(start or Path.cwd())
+    return follow_redirect(store) if store else None
+
+
+def nearest_store_dir(start: Path) -> Optional[Path]:
+    """The first `.cairn` directory upwards, its redirect not followed."""
+    here = start.resolve()
+    return next((c / STORE_DIRNAME for c in (here, *here.parents) if (c / STORE_DIRNAME).is_dir()), None)
 
 
 def follow_redirect(store: Path) -> Path:

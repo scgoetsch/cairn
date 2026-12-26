@@ -460,57 +460,68 @@ def replay_memory_events(conn: sqlite3.Connection, ledger: Mapping[str, Any],
 
     A life starts at a memory_set whose old_hash is null (remember inserted the row); a life
     whose first event updates (old_hash set) began before the events, so its created_at is
-    left to the import (None here). updated_at is the last memory_set of the current life.
+    left to the import (None here). updated_at is the last change of the current life.
+
+    After `cairn merge` one key's events can be two clones' in a row (HEAD's, then the other's),
+    and the last one may belong to the side that did not decide the state. So a live memory's
+    times come from the last change that wrote the body it has, and a key the export lacks is
+    deleted at its last memory_deleted, whatever sets follow that.
     Returns (tombstone rows, {key: (created_at, updated_at)} for live keys, warnings)."""
-    life_started: Dict[str, Optional[str]] = {}
-    last_set: Dict[str, str] = {}
-    deleted: Dict[str, Tuple[Optional[str], str]] = {}
-    seen: Set[str] = set()
+    history: Dict[str, List[Tuple[str, str, Dict[str, Any]]]] = {}
     for row in conn.execute("SELECT kind, memory_key, created_at, data FROM events "
                             "WHERE kind IN ('memory_set', 'memory_deleted') ORDER BY rowid"):
-        key = row["memory_key"]
-        if not key:
-            continue
-        seen.add(key)
-        if row["kind"] == "memory_set":
-            data = json.loads(row["data"])
-            created = data.get("old_hash") is None
-            life_started.setdefault(key, row["created_at"] if created else None)
-            # The writer moves updated_at only when the body changes; a rewrite with the same
-            # body (old_hash == new_hash) is an event and not a change, here as there.
-            if created or data.get("old_hash") != data.get("new_hash"):
-                last_set[key] = row["created_at"]
-            deleted.pop(key, None)
-        else:
-            earlier = deleted.get(key)              # a second delete with no set between keeps
-            start = life_started.pop(key, None)     # the first one's life start
-            deleted[key] = (start if start is not None else (earlier[0] if earlier else None),
-                            row["created_at"])
-            # last_set is kept: a key that is in the export although its last event is a
-            # delete (warned below) keeps the times of the sets before it.
+        if row["memory_key"]:
+            history.setdefault(row["memory_key"], []).append(
+                (row["kind"], row["created_at"], json.loads(row["data"])))
+    seen: Set[str] = set(history)
+    hashes = {r[0]: r[1] for r in conn.execute("SELECT key, body_hash FROM memories")}
     stones: List[Tuple[str, Optional[str], str]] = []
     warnings: List[str] = []
-    for key, (first_seen, deleted_at) in sorted(deleted.items()):
+    stamps: MemoryStamps = {}
+    for key, rows in sorted(history.items()):
+        # The writer moves updated_at only when the body changes; a rewrite with the same body
+        # (old_hash == new_hash) is an event and not a change, here as there.
+        changes = [i for i, (kind, _, data) in enumerate(rows) if kind == "memory_set"
+                   and (data.get("old_hash") is None or data.get("old_hash") != data.get("new_hash"))]
+        deletes = [i for i, (kind, _, _) in enumerate(rows) if kind == "memory_deleted"]
         if key in live_keys:
-            warnings.append(f"memory {key} is in the export and its later history event is "
-                            "memory_deleted; keeping the export's copy, no tombstone")
-            continue
-        if first_seen is None:
-            first_seen = (ledger.get(key) or {}).get("first_seen")
-        stones.append((key, first_seen, deleted_at))
+            wrote = [i for i in changes if rows[i][2].get("new_hash") == hashes.get(key)]
+            last = (wrote or changes or [len(rows) - 1])[-1]
+            started, updated = _life_start(rows[:last + 1]), rows[last][1] if changes else None
+            if started or updated:
+                stamps[key] = (started, updated)
+            # Deleted with no other life after the one it has: not another clone's doing.
+            if rows[-1][0] == "memory_deleted" and (not changes or last == changes[-1]):
+                warnings.append(f"memory {key} is in the export and its later history event is "
+                                "memory_deleted; keeping the export's copy, no tombstone")
+        elif deletes:
+            first_seen = _life_start(rows[:deletes[-1] + 1])
+            if first_seen is None:
+                first_seen = (ledger.get(key) or {}).get("first_seen")
+            stones.append((key, first_seen, rows[deletes[-1]][1]))
+        else:
+            warnings.append(f"memory {key} has a memory_set event and is not in the export; "
+                            "no tombstone (the export has no deletion time)")
     for key, entry in sorted(ledger.items()):
         if entry.get("deleted_at") and key not in live_keys and key not in seen:
             stones.append((key, entry.get("first_seen"), entry["deleted_at"]))
-    for key in sorted(seen - deleted.keys() - live_keys):
-        warnings.append(f"memory {key} has a memory_set event and is not in the export; "
-                        "no tombstone (the export has no deletion time)")
-    # A live key whose last event is a delete (warned above) keeps that life's start too.
-    started = {key: life_started.get(key) or (deleted[key][0] if key in deleted else None)
-               for key in live_keys}
-    stamps: MemoryStamps = {key: (started[key], last_set.get(key))
-                            for key in live_keys & (set(last_set) | set(started))
-                            if started[key] or last_set.get(key)}
     return stones, stamps, warnings
+
+
+def _life_start(rows: Sequence[Tuple[str, str, Dict[str, Any]]]) -> Optional[str]:
+    """When the life the last of these rows belongs to began, None when before the events. A
+    second delete with no set between keeps the first one's life."""
+    start: Optional[str] = None
+    inside = ended = False
+    before: Optional[str] = None
+    for kind, when, data in rows:
+        if kind == "memory_set":
+            if not inside:
+                start, inside = (when if data.get("old_hash") is None else None), True
+        else:
+            before = start if inside and start is not None else before
+            start, inside, ended = None, False, True
+    return start if inside else (before if ended else None)
 
 
 def import_events(conn: sqlite3.Connection, path: Path) -> int:
