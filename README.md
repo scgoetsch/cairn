@@ -387,7 +387,12 @@ Refused by design:
   files become empty, and git drops them). A `--skip` after that step cannot be seen: the skipped
   commit's store writes stay;
 - `git rebase --apply`, which keeps no list of its commits;
+- a commit that does not track all four store files: a missing one would join as an empty one;
 - a worktree that shares another checkout's store: merge in that checkout.
+
+After a merge, a checkout of a commit from before it can hold the store's older events in another
+order. The store then has everything, but writes there are refused until the branch has the merge
+too (`git merge` the branch that has it) or is left again; reads work.
 
 `cairn merge --staged` is for a pre-commit check that otherwise compares the staged files with the
 store. During a git merge, rebase or cherry-pick it exits 0 when the staged store files are ahead of

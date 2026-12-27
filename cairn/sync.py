@@ -120,8 +120,9 @@ def merged_in(store: List[str], tracked: List[str]) -> bool:
     for byte, with other clones' lines around it. Their order may differ, because each merge puts
     the merging clone's lines first. A changed or dropped line of this store's is still diverged:
     lines are compared, not ids (an id-set test is what workspace-7m8.21 rejected, since an edited
-    line keeps its id)."""
-    return len(tracked) > len(store) and set(store) <= set(tracked)
+    line keeps its id). The same lines in another order: both clones merged, and git took one of the
+    two merges. What `--keep` decided is a line of its own, so nothing else differs but the order."""
+    return len(tracked) >= len(store) and set(store) <= set(tracked)
 
 
 def _line_at(conn: sqlite3.Connection, index: int) -> Optional[str]:
@@ -351,14 +352,23 @@ def full_state(conn: sqlite3.Connection, store_dir: Path) -> Tuple[str, str]:
         return state, f"{len(store) - len(tracked)} events not exported yet"
     if state == BEHIND:
         return state, f"{len(tracked) - len(store)} events in the files the store does not have"
+    if set(tracked) <= set(store):
+        return state, OLDER
     first = next(i for i, (a, b) in enumerate(zip(store + [""], tracked + [""])) if a != b)
     return state, (f"the histories part at event {first + 1}: the store has "
                    f"{len(store) - first} events the files lack, the files {len(tracked) - first} "
                    "the store lacks")
 
 
-def stale_message(state: str, store_dir: Path) -> str:
+OLDER = ("this checkout is at a commit from before a `cairn merge` the store has taken in: the store has "
+         "all its events, in the merged order")
+
+
+def stale_message(state: str, store_dir: Path, detail: str = "") -> str:
     where = exports_dir(store_dir)
+    if detail == OLDER:
+        return ("to write here, bring this branch up to the merge first (git merge the branch that has it), "
+                "or check that branch out again")
     if state == BEHIND:
         op = uncommitted_merge(store_dir)
         if op:
@@ -447,7 +457,7 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
         finally:
             conn.close()
         if state == DIVERGED:
-            raise StoreError(f"{detail}; {stale_message(DIVERGED, store_dir)}")
+            raise StoreError(f"{detail}; {stale_message(DIVERGED, store_dir, detail)}")
         if state != BEHIND:
             return SyncResult(state, detail)
     else:

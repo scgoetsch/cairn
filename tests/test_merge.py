@@ -892,6 +892,44 @@ class NarrowedCasesTest(Helpers):
         self.assertIn("Merged (merge", self.join())
         self.finish_and_converge()
 
+    def test_a_clone_that_does_not_track_the_memories(self):
+        self.git(self.a, "rm", "-q", "--cached", ".cairn/memories.jsonl")
+        self.git(self.a, "commit", "-q", "-m", "untrack")
+        self.git(self.a, "push", "-q", "origin", "main")
+        self.w(self.b, "create", "--silent", "--title", "from b", actor="bob")
+        self.commit(self.b, "b")
+        self.w(self.a, "create", "--silent", "--title", "from a")
+        self.refresh(self.a)
+        self.git(self.a, "commit", "-q", "-a", "-m", "a")
+        self.git(self.a, "push", "-q", "origin", "main")
+        self.git(self.b, "pull", "-q", "--no-rebase", "origin", "main", check=False)
+        self.assertIn("does not track memories.jsonl", self.refused(self.b))
+
+    def test_both_clones_merged_and_git_took_one_of_the_merges(self):
+        self.one_each()
+        self.take(self.a, self.b, "merge")
+        self.assertEqual(self.merge(self.a)[0], 0)
+        self.land(self.a)
+        self.join()
+        self.take(self.a, self.b, "rebase")
+        self.ok(self.a, "sync")
+        self.assertEqual(self.ok(self.a, "export", "--all"), self.ok(self.b, "export", "--all"))
+        self.assertTrue({"from a", "from b"} <= self.titles(self.a))
+
+    def test_a_branch_from_before_the_merge_says_what_to_do(self):
+        self.one_each()
+        self.git(self.a, "branch", "old")
+        self.join()
+        self.finish_and_converge()
+        self.commit(self.a, "again")
+        self.git(self.a, "checkout", "-q", "old")
+        for argv in (("sync",), ("create", "--title", "x", "--actor", "al")):
+            code, _, err = self.cli(*argv, cwd=self.a)
+            self.assertEqual(code, 2)
+            self.assertIn("git merge the branch that has it", err)
+        self.git(self.a, "merge", "-q", "main")
+        self.assertEqual(self.ok(self.a, "sync", "--status").split(":")[0], "equal")
+
     def test_the_apply_backend(self):
         self.one_each()
         self.git(self.b, "rebase", "--apply", "origin/main", check=False)
@@ -1057,11 +1095,11 @@ class MergedInTest(StoreCase):
     def test_a_clone_after_a_merge_is_behind_whatever_the_order(self):
         store = ["b1", "b2", "m1", "m2"]
         for tracked in (["b1", "b2", "t1", "m1", "m2"], ["b1", "b2", "t1", "m1", "m2", "later"],
-                        ["b1", "b2", "m2", "t1", "m1"]):
+                        ["b1", "b2", "m2", "t1", "m1"], ["b1", "b2", "m2", "m1"]):
             self.assertEqual(syncmod.relation(store, tracked), syncmod.BEHIND, tracked)
 
     def test_an_edited_or_dropped_line_stays_diverged(self):
         store = ["b1", "m1", "m2"]
         for tracked in (["b1", "t1", "m1", "M2"], ["b1", "t1", "m2"], ["b1", "t1", "t2", "t3"],
-                        ["b1", "m2", "m1"]):
+                        ["b1", "m2"]):
             self.assertEqual(syncmod.relation(store, tracked), syncmod.DIVERGED, tracked)

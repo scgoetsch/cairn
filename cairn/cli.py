@@ -121,6 +121,11 @@ def store_dir_or_fail(start: Path) -> Path:
 _OPEN: List[sqlite3.Connection] = []
 
 
+def stale(state: str, conn: sqlite3.Connection, store: Path) -> str:
+    detail = syncmod.full_state(conn, store)[1] if state == syncmod.DIVERGED else ""
+    return syncmod.stale_message(state, store, detail)
+
+
 def connect(start: Path) -> sqlite3.Connection:
     store = store_dir_or_fail(start)
     conn = open_db(db_path(store))
@@ -128,7 +133,7 @@ def connect(start: Path) -> sqlite3.Connection:
     if get_meta(conn, "writable") == "1":
         state = syncmod.quick_state(conn, store)
         if state in (syncmod.BEHIND, syncmod.DIVERGED):
-            print(f"{PROG}: warning: {syncmod.stale_message(state, store)}", file=sys.stderr)
+            print(f"{PROG}: warning: {stale(state, conn, store)}", file=sys.stderr)
     return conn
 
 
@@ -846,7 +851,7 @@ def open_writer(args, start: Path, *, claim: bool = False) -> Writer:
     _OPEN.append(conn)
     state = syncmod.quick_state(conn, store)
     if state in (syncmod.BEHIND, syncmod.DIVERGED):
-        raise Refused(f"write refused: {syncmod.stale_message(state, store)}")
+        raise Refused(f"write refused: {stale(state, conn, store)}")
     prefixes = [*load_config(store).get("issue_prefixes", []),
                 *(p.strip() for p in os.environ.get(ENV_PREFIXES, "").split(",") if p.strip())]
     return Writer(conn, actor=resolve_actor(args, start, claim=claim),

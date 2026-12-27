@@ -177,6 +177,12 @@ def read_side(checkout: Path, where: str, ref: str, name: str) -> Side:
     if issues_text is None:
         raise MergeRefused(f"{name} ({ref[:12]}) has no {where}/{syncmod.ISSUES}: not a cairn "
                            "store of 0.7.0 or later there")
+    missing = [n for n in syncmod.EXPORT_FILES if _show(checkout, ref, f"{where}/{n}") is None]
+    if missing and name != "the merge base":      # a base from before a file was tracked is just older
+        # Read as empty, an untracked memories.jsonl would join to no memories at all.
+        raise MergeRefused(f"{name} ({ref[:12]}) does not track {', '.join(missing)}: git has to carry all "
+                           "four store files for two clones to be joined. Abort the git operation, commit "
+                           "the missing file on both clones, and start it again")
     issues: Dict[str, Dict[str, Any]] = {}
     memories: Dict[str, str] = {}
     for text in (issues_text, _show(checkout, ref, f"{where}/{syncmod.MEMORIES}") or ""):
