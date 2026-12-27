@@ -305,7 +305,8 @@ clone's database up to them. It compares the store's event history with the trac
 a later export of one store is a string prefix of the new one, so the two are **equal**, the
 store is **ahead** (writes not exported yet: the export refresh writes them), the store is
 **behind** (a pull brought another clone's work: `sync` rebuilds the database from the four files,
-which hold everything it has, and keeps the old one as `cairn.db.before-sync-<time>`), or they
+which hold everything it has, and keeps the old one as `cairn.db.before-sync-<time>`; on native
+Windows since 0.13.1, and there it waits up to 5 seconds for other programs to close the store), or they
 **diverged** (both clones wrote: refused, and `sync` says where the histories part; `cairn
 merge` joins their files, below). After a merge each clone finds every line of its own history in
 the joined file, and is **behind**. While git has a merge, rebase or cherry-pick under way that has

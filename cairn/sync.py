@@ -37,7 +37,8 @@ from typing import List, Optional, Tuple
 
 from .importer import build_writable
 from .queries import event_object, events_lines, go_json
-from .store import DB_FILENAME, StoreError, db_path, get_meta, load_config, open_db, open_writable
+from .store import (BUSY_TIMEOUT_MS, DB_FILENAME, StoreError, db_path, get_meta, load_config, open_db,
+                    open_writable)
 
 EXPORTS_DIRNAME = ".beads"            # where they lived before 0.7.0 (bd's directory)
 ISSUES, MEMORIES, ALLOCATOR, EVENTS = "issues.jsonl", "memories.jsonl", "allocator.json", "events.jsonl"
@@ -503,6 +504,8 @@ def _swap_in(path: Path, fresh: Path, judged: int, events: int) -> Optional[Path
     backup = path.with_name(f"{path.name}.before-sync-{stamp}")
     if backup.exists():
         backup = backup.with_name(f"{backup.name}-{uuid.uuid4().hex[:8]}")
+    if os.name == "nt":
+        return _swap_in_closed(path, fresh, judged, events, backup)
     conn = open_writable(path)
     try:
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -519,5 +522,44 @@ def _swap_in(path: Path, fresh: Path, judged: int, events: int) -> Optional[Path
         conn.execute("ROLLBACK")
     finally:
         conn.close()
+    open_writable(path).close()
+    return backup
+
+
+def _swap_in_closed(path: Path, fresh: Path, judged: int, events: int, backup: Path) -> Path:
+    """_swap_in for Windows, which refuses to rename a file any process has open, this one
+    included (workspace-0quz). So the lock cannot be held across the rename; the refusal does its
+    work instead: once the rename goes through nobody has the old store open, and no write can
+    reach it under its new name. What was written before that is found by looking at the renamed
+    file, and then it is put back."""
+    open_writable(path).close()                       # the last close folds a leftover -wal in
+    deadline = time.monotonic() + BUSY_TIMEOUT_MS / 1000
+    while True:
+        try:
+            os.rename(path, backup)
+            break
+        except PermissionError as exc:                # another cairn has it open, for a moment
+            if time.monotonic() > deadline:
+                raise StoreError(f"another program keeps {path} open, and Windows does not let an "
+                                 "open file be replaced; nothing was changed. Close it, then run "
+                                 "`cairn sync` again") from exc
+            time.sleep(0.05)
+    try:
+        for suffix in ("-wal", "-shm"):               # left by a process that died just before
+            side = Path(f"{path}{suffix}")
+            if side.exists():
+                os.replace(side, Path(f"{backup}{suffix}"))
+        conn = open_writable(backup)
+        try:
+            found = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        finally:
+            conn.close()
+        if os.stat(backup).st_ino != judged or found != events:
+            raise StoreError("a write landed while the store was being rebuilt; run `cairn sync` again")
+        os.link(fresh, path)
+    except BaseException:
+        if not path.exists():                         # else another sync has built the store
+            os.rename(backup, path)
+        raise
     open_writable(path).close()
     return backup

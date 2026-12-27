@@ -9,9 +9,10 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from unittest import mock
 
 from cairn import sync as syncmod
-from cairn.store import db_path, open_writable
+from cairn.store import StoreError, db_path, open_writable
 from cairn.writer import WriteConflict, Writer
 
 from .helpers import StoreCase
@@ -421,3 +422,82 @@ class ExportsInTheStoreDirectoryTest(SyncCase):
     def test_beads_is_read_while_the_store_directory_has_none(self):
         self.started()
         self.assertEqual(syncmod.exports_dir(self.b / ".cairn"), self.b / ".beads")
+
+
+class SwapClosedTest(SyncCase):
+    """The swap Windows gets (workspace-0quz), run on every platform; `held` stands in for its refusal
+    to rename an open file."""
+
+    def setUp(self):
+        super().setUp()
+        self.started()
+        self.ok(self.b, "sync")
+        self.db = db_path(self.b / ".cairn")
+        self.fresh = self.db.with_name("fresh.db")
+        self.w(self.a, "create", "--silent", "--title", "from a")
+        source = open_writable(db_path(self.a / ".cairn"))
+        source.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        source.close()
+        shutil.copy(db_path(self.a / ".cairn"), self.fresh)
+        self.backup = self.db.with_name("cairn.db.before-sync-x")
+        self.judged, self.events = os.stat(self.db).st_ino, self.count(self.db)
+
+    def count(self, path):
+        conn = open_writable(path)
+        try:
+            return conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        finally:
+            conn.close()
+
+    def swap(self):
+        return syncmod._swap_in_closed(self.db, self.fresh, self.judged, self.events, self.backup)
+
+    def test_the_new_store_is_in_place_and_the_old_one_kept(self):
+        self.assertEqual(self.swap(), self.backup)
+        self.assertEqual(self.count(self.db), self.events + 1)
+        self.assertEqual(self.count(self.backup), self.events)
+
+    def test_a_write_that_lands_first_is_kept_and_the_swap_refused(self):
+        real = os.rename
+        def late(src, dst):
+            if Path(src) == self.db:                  # the last moment before the rename
+                self.w(self.b, "create", "--silent", "--title", "late")
+            real(src, dst)
+        with mock.patch.object(syncmod.os, "rename", late), self.assertRaisesRegex(StoreError, "a write landed"):
+            self.swap()
+        self.assertIn("late", self.ok(self.b, "list"))
+        self.assertFalse(self.backup.exists())
+
+    def test_a_store_held_open_for_a_moment_is_waited_for(self):
+        real, held = os.rename, [2]
+        def rename(src, dst):
+            if held[0]:
+                held[0] -= 1
+                raise PermissionError(13, "in use")
+            real(src, dst)
+        with mock.patch.object(syncmod.os, "rename", rename):
+            self.swap()
+        self.assertEqual(self.count(self.db), self.events + 1)
+
+    def test_a_store_that_stays_open_is_left_alone(self):
+        with mock.patch.object(syncmod.os, "rename", side_effect=PermissionError(13, "in use")), \
+                mock.patch.object(syncmod, "BUSY_TIMEOUT_MS", 0), \
+                self.assertRaisesRegex(StoreError, "keeps .* open"):
+            self.swap()
+        self.assertEqual(self.count(self.db), self.events)
+
+    def test_a_failure_after_the_rename_puts_the_store_back(self):
+        with mock.patch.object(syncmod.os, "link", side_effect=OSError("no links here")), \
+                self.assertRaisesRegex(OSError, "no links"):
+            self.swap()
+        self.assertEqual(self.count(self.db), self.events)
+        self.assertFalse(self.backup.exists())
+
+    def test_a_store_built_meanwhile_is_not_replaced(self):
+        def link(src, dst):
+            shutil.copy(self.fresh, self.db)
+            raise FileExistsError(17, "exists")
+        with mock.patch.object(syncmod.os, "link", link), self.assertRaises(FileExistsError):
+            self.swap()
+        self.assertEqual(self.count(self.db), self.events + 1)
+        self.assertEqual(self.count(self.backup), self.events)
