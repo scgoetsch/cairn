@@ -285,24 +285,44 @@ class LauncherTest(StoreCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual([i["id"] for i in json.loads(proc.stdout)], ["t-epic.1"])
 
-    @unittest.skipUnless(os.name == "nt", "cmd")
-    def test_the_windows_launcher_passes_arguments_and_the_exit_code(self):
-        launcher = Path(__file__).resolve().parents[1] / "bin" / "cairn.cmd"
+    def test_the_script_has_lf_in_any_checkout(self):
+        script = Path(__file__).resolve().parents[1] / "bin" / "cairn"
+        self.assertNotIn(b"\r", script.read_bytes())        # Git Bash: "python3\r: No such file"
 
-        def run(line: str, code: int = 0) -> str:
-            proc = subprocess.run(f'cmd /d /s /c ""{launcher}" {line}"', cwd=self.workspace,
-                                  capture_output=True, encoding="utf-8")
+    @unittest.skipUnless(os.name == "nt", "cmd and PowerShell")
+    def test_the_ways_to_start_it_on_windows(self):
+        script = Path(__file__).resolve().parents[1] / "bin" / "cairn"
+
+        def run(command, code=0, **env):
+            proc = subprocess.run(command, cwd=self.workspace, capture_output=True, encoding="utf-8",
+                                  env={**os.environ, **env})
             self.assertEqual(proc.returncode, code, proc.stderr)
             return proc.stdout.strip()
-        run("init --prefix t")
-        title = "a (b) & c | d ^ e; it's 5"
-        made = run(f'create --silent --actor a --title "{title}"')
-        self.assertEqual(json.loads(run(f"show {made} --json"))[0]["title"], title)
-        run("show t-none", 1)
-        run("nonsense", 2)
-        ps = subprocess.run(["powershell", "-NoProfile", "-Command", f"& '{launcher}' show {made} --json"],
-                            cwd=self.workspace, capture_output=True, encoding="utf-8")
-        self.assertEqual(json.loads(ps.stdout)[0]["title"], title, ps.stderr)
+
+        def cmd(line, code=0, options="", **env):
+            return run(f'cmd /d {options} /s /c ""{script}.cmd" {line}"', code, **env)
+
+        def powershell(call, code=0):
+            return run(["powershell", "-NoProfile", "-Command", f"& {call}; exit $LASTEXITCODE"], code)
+
+        def title(made):
+            return json.loads(cmd(f"show {made} --json"))[0]["title"]
+        cmd("init --prefix t")
+        hard = "a (b) & c | d ^ e; it's 5!"
+        self.assertEqual(title(cmd(f'create --silent --actor a --title "{hard}"', options="/v:on")), hard)
+        cmd("show t-none", 1)
+        cmd("nonsense", 2)
+        # without the py launcher (it is in C:/Windows), `python` is used
+        path = os.pathsep.join([str(Path(sys.executable).parent), os.path.join(os.environ["SystemRoot"], "System32")])
+        self.assertEqual(title(cmd(f'create --silent --actor a --title "{hard}"', PATH=path)), hard)
+        cmd("show t-none", 1, PATH=path)
+        powershell(f"'{script}.cmd' show t-none", 1)
+        # what the README's PowerShell function runs
+        for text in ("a&b", "a|b c"):
+            made = powershell(f"'{sys.executable}' '{script}' create --silent --actor a --title '{text}'")
+            self.assertEqual(title(made), text)
+        made = powershell(f"'{sys.executable}' '{script}' create --silent --actor a --title t -d \"one`ntwo\"")
+        self.assertEqual(json.loads(cmd(f"show {made} --json"))[0]["description"], "one\ntwo")
 
     def test_a_closed_pipe_ends_quietly_like_bd(self):
         # `cairn ready --json | true`: the output fits Python's buffer, so the broken pipe

@@ -27,17 +27,21 @@ ln -s "$PWD/bin/cairn" ~/.local/bin/cairn     # nothing to pip install
 
 Needs Python 3.9+ and, for shadow mode, `bd` on PATH.
 
-On native Windows there is no symlink to make: put the checkout's `bin` directory on `PATH`.
+On native Windows there is no symlink to make:
 
-```powershell
-[Environment]::SetEnvironmentVariable("Path", "C:\path\to\cairn\bin;" + [Environment]::GetEnvironmentVariable("Path", "User"), "User")
-```
-
-cmd and PowerShell then run `bin\cairn.cmd`, which finds Python through the `py` launcher or `python`.
-Git Bash runs `bin/cairn` itself and needs a `python3` on `PATH`; the python.org installer makes only
-`python.exe`, so there use `alias cairn='cairn.cmd'` or copy `python.exe` to `python3.exe`. **A text of
-several lines does not survive `cairn.cmd`**: cmd ends a command at the first line break. Give it as
-a file (`--body-file F`) or from Git Bash with `python3`.
+- **cmd:** add the checkout's `bin` directory to `Path` (Settings, "Edit environment variables for your
+  account"). `bin\cairn.cmd` then finds Python through the `py` launcher, else `python`.
+- **PowerShell:** put this in `$PROFILE`. `cairn.cmd` works too, but cmd ends a command at the first line
+  break and acts on a `&` or `|` in an argument that has no spaces; this does not go through cmd.
+  ```powershell
+  function cairn { py -3 C:\path\to\cairn\bin\cairn @args }
+  ```
+- **Git Bash,** which git hooks and many agents use: with `bin` on `PATH` it runs `bin/cairn` and needs a
+  `python3`. The python.org installer makes none and Windows has a stub of that name that opens the Store,
+  so make one in a directory that comes first on `PATH`:
+  ```bash
+  mkdir -p ~/bin && printf '#!/bin/sh\nexec py -3 "$@"\n' > ~/bin/python3
+  ```
 
 ## Use
 

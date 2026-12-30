@@ -36,7 +36,7 @@ from typing import List, NamedTuple, Optional, Tuple
 
 from .queries import event_object, events_lines, go_json
 from .store import (DB_FILENAME, StoreError, db_path, get_meta, load_config, open_db, open_writable,
-                    place, replace)
+                    place, replace, sqlite_uri)
 
 EXPORTS_DIRNAME = ".beads"            # where they lived before 0.7.0 (bd's directory)
 ISSUES, MEMORIES, ALLOCATOR, EVENTS = "issues.jsonl", "memories.jsonl", "allocator.json", "events.jsonl"
@@ -511,7 +511,8 @@ def _swap_in(path: Path, fresh: Path, judged: Optional[Judged]) -> Optional[Path
     try:
         backup = _backup(path)                         # before the lock: writers wait 5 s at most
         conn.execute("PRAGMA foreign_keys = OFF")      # cannot change inside a transaction
-        conn.execute("ATTACH DATABASE ? AS fresh", (str(fresh),))
+        # mode=rw: a plain ATTACH makes an empty database if the file went away meanwhile
+        conn.execute("ATTACH DATABASE ? AS fresh", (sqlite_uri(fresh, "rw"),))
         conn.execute("BEGIN IMMEDIATE")
         if _judged(conn, path) != judged:              # so the copy, too, is of what was judged
             raise StoreError("a write landed while the store was being rebuilt; run `cairn sync` again")
@@ -519,9 +520,10 @@ def _swap_in(path: Path, fresh: Path, judged: Optional[Judged]) -> Optional[Path
         backup = _keep(path, backup)                   # under the write lock, so no other sync names one
         conn.execute("COMMIT")
     except BaseException:
-        if conn.in_transaction:
+        undone = conn.in_transaction                   # not when a signal came just after the COMMIT
+        if undone:
             conn.execute("ROLLBACK")
-        if backup is not None:
+        if backup is not None and (undone or backup.name.endswith("-backup")):
             with contextlib.suppress(OSError):         # the store is unchanged
                 backup.unlink()
         raise

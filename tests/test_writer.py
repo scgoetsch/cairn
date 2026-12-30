@@ -401,7 +401,7 @@ class Bd14Test(WritableCase):
         self.w("label", "remove", a, "y")
         events = self.cli("export", "--events")[1]
         code, _, err = self.cli("label", "add", a, "typo", "z", "--actor", "alice")      # `typo` is read as an id
-        self.assertNotEqual(code, 0)
+        self.assertEqual(code, 1)
         self.assertIn("comma-separated", err)
         self.assertEqual(self.cli("export", "--events")[1], events)                      # and `a` got no `z`
         self.assertEqual(json.loads(self.cli("label", "list", a, "--json")[1]), ["x"])

@@ -1,4 +1,5 @@
 # compared byte for byte with their checksums (tests/contract/manifest.json)
 tests/contract/** -text
-# cmd needs CRLF to find a goto label reliably
+# Git Bash cannot start a script whose #! line ends in CR; cmd needs CRLF to find a goto label reliably
+bin/cairn text eol=lf
 *.cmd text eol=crlf

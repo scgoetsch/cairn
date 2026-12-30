@@ -658,12 +658,53 @@ class LeftoverTest(SyncCase):
         self.w(self.a, "create", "--title", "more")
         self.refresh(self.a)
         self.push(self.a, self.b)
-        old, running = (self.b / ".cairn" / f"cairn.db.sync-{n}" for n in ("1-old", "2-running"))
+        old, running = (self.b / ".cairn" / f"cairn.db.sync-{n}" for n in ("1-old-backup", "2-running"))
         for path in (old, running):
             path.write_bytes(b"x")
         os.utime(old, (1, 1))
         self.ok(self.b, "sync")
         self.assertEqual((old.exists(), running.exists()), (False, True))
+
+    def swap(self):
+        """b is behind; the arguments of the swap that `cairn sync` is about to make."""
+        self.started()
+        self.ok(self.b, "sync")
+        self.w(self.a, "create", "--title", "more")
+        self.refresh(self.a)
+        self.push(self.a, self.b)
+        return mock.patch.object(syncmod, "_swap_in", wraps=syncmod._swap_in)
+
+    def test_a_rebuild_that_went_away_does_not_empty_the_store(self):
+        real = syncmod._backup
+        with self.swap():
+            def gone(path):
+                for left in path.parent.glob("cairn.db.sync-*"):
+                    left.unlink()
+                return real(path)
+            before = self.ok(self.b, "export", "--all")
+            with mock.patch.object(syncmod, "_backup", gone):
+                self.assertNotEqual(self.cli("sync", cwd=self.b)[0], 0)
+        self.assertEqual(self.ok(self.b, "export", "--all"), before)
+        self.assertEqual(list((self.b / ".cairn").glob("cairn.db.*sync-*")), [])
+
+    def test_a_signal_just_after_the_commit_does_not_take_the_copy(self):
+        class Interrupted:
+            def __init__(self, conn):
+                self.conn = conn
+
+            def __getattr__(self, name):
+                return getattr(self.conn, name)
+
+            def execute(self, sql, *args):
+                done = self.conn.execute(sql, *args)
+                if sql == "COMMIT":
+                    raise KeyboardInterrupt
+                return done
+        with self.swap(), mock.patch.object(syncmod, "open_writable", lambda p: Interrupted(open_writable(p))):
+            with self.assertRaises(KeyboardInterrupt):
+                syncmod.sync(self.b / ".cairn")
+        self.assertEqual(self.ok(self.b, "sync", "--status").split(":")[0], "equal")
+        self.assertEqual(len(list((self.b / ".cairn").glob("cairn.db.before-sync-*"))), 1)
 
     def test_the_copy_a_killed_sync_made_is_under_a_name_that_is_cleaned_up(self):
         self.started()

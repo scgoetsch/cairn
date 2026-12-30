@@ -1399,7 +1399,7 @@ def cmd_label(args, start: Path) -> int:
     try:
         done = writer.label(words[:-1], labels_arg([words[-1]]), add=add)
     except writermod.WriteConflict as exc:             # a label typed as an id, say: nothing was changed
-        if len(words) == 2 or "no issue found" not in str(exc):
+        if "no issue found" not in str(exc):
             raise
         raise writermod.WriteConflict(f"{exc} (several labels go in one comma-separated argument: "
                                       f"label {args.action} ID a,b)") from exc
