@@ -1,6 +1,5 @@
 # cairn's own checks (workspace-qc1f). The stress run is the one that has caught a lost write, so it
-# runs on every platform a store is used on. The whole suite runs on Linux only: on native Windows
-# 8 modules still fail and on macOS two tests call `sed -i` in GNU's form (workspace-hli5).
+# runs on every platform a store is used on, and so does the suite (workspace-hli5).
 name: ci
 on:
   push:
@@ -32,11 +31,17 @@ jobs:
       - name: "control: the 0.13.0 swap, which may lose writes (reported, never fails)"
         run: python -X utf8 dev/sync-stress.py 60 --control
   suite:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    defaults: {run: {shell: bash}}
     steps:
       - uses: actions/checkout@v7
-      - run: |
+      - name: the suite, one process per module
+        run: |
           git config --global user.email ci@example.invalid
           git config --global user.name ci
-          python3 -m unittest discover -s tests -t .
+          python -X utf8=0 dev/run-tests.py
