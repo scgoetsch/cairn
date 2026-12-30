@@ -192,12 +192,15 @@ def _first_line(f) -> str:
 
 
 def _last_line(f, size: int) -> str:
-    """The last non-empty line, read back from the end of an open binary file."""
+    """The last non-empty line, read back from the end of an open binary file; "" when the file has
+    become shorter than `size` meanwhile."""
     tail = b""
     while True:
         start = max(0, size - len(tail) - (1 << 16))
         f.seek(start)
         tail = f.read(size - start)
+        if len(tail) < size - start:
+            return ""
         body = tail.rstrip(b"\r\n")
         cut = body.rfind(b"\n")
         if cut >= 0 or start == 0:

@@ -15,6 +15,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from cairn import importer
 from cairn import sync as syncmod
 from cairn.store import StoreError, db_path, open_db, open_writable
 from cairn.writer import WriteConflict, Writer
@@ -633,6 +634,24 @@ class SwapTest(SyncCase):
 
 
 class LeftoverTest(SyncCase):
+    def test_a_history_cut_short_while_it_is_read_ends_the_read(self):
+        path = self.workspace / "short"
+        path.write_bytes(b"x\n")
+        with open(path, "rb") as f:
+            self.assertEqual(syncmod._last_line(f, 200_000), "")      # looped for ever before 0.14.0
+
+    def test_a_shadow_beside_exports_is_refused_and_left_alone(self):
+        self.started()
+        db = db_path(self.b / ".cairn")
+        if db.exists():
+            db.unlink()
+        importer.build_store(db, self.b / ".beads" / "issues.jsonl")
+        before = db.read_bytes()
+        code, _, err = self.cli("sync", cwd=self.b)
+        self.assertEqual(code, 2)
+        self.assertIn("read-only shadow", err)
+        self.assertEqual(db.read_bytes(), before)
+
     def test_a_rebuild_abandoned_by_a_killed_sync_is_removed_and_a_running_one_is_not(self):
         self.started()
         self.w(self.a, "create", "--title", "more")
@@ -685,7 +704,6 @@ class OpenTest(SyncCase):
         self.assertTrue(reader.in_transaction)
 
     def test_an_imported_store_has_wal_before_it_has_its_name(self):
-        from cairn import importer
         self.started()
         seen = []
         real = importer.place

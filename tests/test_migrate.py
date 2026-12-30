@@ -12,6 +12,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from cairn import doltseed
 from cairn.queries import Snapshot, go_json
@@ -560,6 +561,17 @@ class ExportFormatTest(StoreCase):
     def test_go_json(self):
         self.assertEqual(go_json({"a": "<>&\u2028\u2029é"}),
                          '{"a":"\\u003c\\u003e\\u0026\\u2028\\u2029é"}')
+
+
+class MigrateMissingTest(unittest.TestCase):
+    def test_a_database_that_goes_away_is_not_replaced_by_an_empty_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "cairn.db"
+            for there in (False, True):        # True: it goes away between the check and the open
+                with self.subTest(there), mock.patch.object(Path, "is_file", return_value=there):
+                    with self.assertRaises(StoreError):
+                        migrate(db)
+                self.assertEqual(os.listdir(tmp), [])
 
 
 class MigrateTest(unittest.TestCase):
