@@ -285,6 +285,25 @@ class LauncherTest(StoreCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual([i["id"] for i in json.loads(proc.stdout)], ["t-epic.1"])
 
+    @unittest.skipUnless(os.name == "nt", "cmd")
+    def test_the_windows_launcher_passes_arguments_and_the_exit_code(self):
+        launcher = Path(__file__).resolve().parents[1] / "bin" / "cairn.cmd"
+
+        def run(line: str, code: int = 0) -> str:
+            proc = subprocess.run(f'cmd /d /s /c ""{launcher}" {line}"', cwd=self.workspace,
+                                  capture_output=True, encoding="utf-8")
+            self.assertEqual(proc.returncode, code, proc.stderr)
+            return proc.stdout.strip()
+        run("init --prefix t")
+        title = "a (b) & c | d ^ e; it's 5"
+        made = run(f'create --silent --actor a --title "{title}"')
+        self.assertEqual(json.loads(run(f"show {made} --json"))[0]["title"], title)
+        run("show t-none", 1)
+        run("nonsense", 2)
+        ps = subprocess.run(["powershell", "-NoProfile", "-Command", f"& '{launcher}' show {made} --json"],
+                            cwd=self.workspace, capture_output=True, encoding="utf-8")
+        self.assertEqual(json.loads(ps.stdout)[0]["title"], title, ps.stderr)
+
     def test_a_closed_pipe_ends_quietly_like_bd(self):
         # `cairn ready --json | true`: the output fits Python's buffer, so the broken pipe
         # surfaced only at interpreter exit, as exit 120 and "Exception ignored ... BrokenPipeError"

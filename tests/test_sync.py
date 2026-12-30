@@ -665,6 +665,59 @@ class LeftoverTest(SyncCase):
         self.ok(self.b, "sync")
         self.assertEqual((old.exists(), running.exists()), (False, True))
 
+    def test_the_copy_a_killed_sync_made_is_under_a_name_that_is_cleaned_up(self):
+        self.started()
+        self.ok(self.b, "sync")
+        self.w(self.a, "create", "--title", "more")
+        self.refresh(self.a)
+        self.push(self.a, self.b)
+
+        def names():
+            return {p.name for p in (self.b / ".cairn").glob("cairn.db.*")}
+        seen, real = [], syncmod._copy_content
+        with mock.patch.object(syncmod, "_copy_content", lambda conn: (seen.append(names()), real(conn))):
+            self.ok(self.b, "sync")
+        left = {n for n in seen[0] if not n.endswith(("-wal", "-shm"))}                  # what a kill leaves
+        self.assertEqual(len([n for n in left if n.endswith("-backup")]), 1, left)
+        self.assertTrue(all(n.startswith("cairn.db.sync-") for n in left), left)
+        self.assertEqual([n.split("-2")[0] for n in names()], ["cairn.db.before-sync"])  # what a finished one keeps
+
+
+class CopySchemaTest(StoreCase):
+    def test_the_schema_is_what_copy_content_can_copy(self):
+        self.cli("init", "--prefix", "t")
+        conn = open_db(db_path(self.workspace / ".cairn"))
+        self.addCleanup(conn.close)
+        rows = conn.execute("SELECT type, name, sql FROM sqlite_master WHERE sql IS NOT NULL").fetchall()
+        self.assertTrue(rows)
+        for kind, name, sql in rows:
+            self.assertIn(kind, ("table", "index", "trigger"), name)
+            self.assertNotRegex(sql.upper(), r"WITHOUT\s+ROWID|AUTOINCREMENT|VIRTUAL\s+TABLE", name)
+
+
+class CrlfCheckoutTest(SyncCase):
+    """core.autocrlf, the default of Git for Windows, turns every tracked file into CRLF."""
+
+    def crlf(self) -> None:
+        for path in [self.b / ".beads" / name for name in FILES] + [self.b / ".cairn" / "config.json"]:
+            path.write_bytes(path.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+            self.assertIn(b"\r\n", path.read_bytes(), path.name)
+
+    def test_a_fresh_build_and_a_catch_up_equal_the_clone_they_came_from(self):
+        issue = self.started()
+        self.w(self.a, "note", issue, "two lines\nand é ✓")
+        for step in ("a fresh clone", "a store that is behind"):
+            self.w(self.a, "create", "--silent", "--title", step)
+            self.refresh(self.a)
+            self.push(self.a, self.b)
+            self.crlf()
+            self.ok(self.b, "sync")
+            for argv in (("export", "--all"), ("export", "--events"), ("export", "--allocator")):
+                self.assertEqual(self.ok(self.b, *argv), self.ok(self.a, *argv), step)
+            self.assertEqual(self.ok(self.b, "sync", "--status").split(":")[0], "equal", step)
+            self.assertEqual(self.ok(self.b, "check").split()[1], "OK", step)
+        self.w(self.b, "create", "--silent", "--title", "b can write")
+
     def test_a_history_in_crlf_with_text_beyond_ascii_is_equal_and_remembered(self):
         self.w(self.a, "create", "--title", "Größe → 5 €")
         self.refresh(self.a)

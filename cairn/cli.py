@@ -1395,16 +1395,16 @@ def cmd_label(args, start: Path) -> int:
     if len(words) < 2:
         raise Refused(f"usage: label {args.action} <id>... <label>[,<label>]")
     writer = open_writer(args, start)
-    for issue_id in words[:-1]:           # before any write: a label typed as an id changes nothing
-        if writer.conn.execute("SELECT 1 FROM issues WHERE id = ?", (issue_id,)).fetchone() is None:
-            raise writermod.WriteConflict(f'no issue found matching "{issue_id}" (several labels go in one '
-                                f"comma-separated argument: label {args.action} ID a,b)")
-    add, out = args.action == "add", []
-    for issue_id in words[:-1]:
-        for label in labels_arg([words[-1]]):
-            changed = writer.label(issue_id, label, add=add)
-            out.append({"issue_id": issue_id, "label": label, "status":
-                        "unchanged" if not changed else "added" if add else "removed"})
+    add = args.action == "add"
+    try:
+        done = writer.label(words[:-1], labels_arg([words[-1]]), add=add)
+    except writermod.WriteConflict as exc:             # a label typed as an id, say: nothing was changed
+        if len(words) == 2 or "no issue found" not in str(exc):
+            raise
+        raise writermod.WriteConflict(f"{exc} (several labels go in one comma-separated argument: "
+                                      f"label {args.action} ID a,b)") from exc
+    out = [{"issue_id": issue_id, "label": label, "status":
+            "unchanged" if not changed else "added" if add else "removed"} for issue_id, label, changed in done]
     if args.json:
         emit_json(out)
     elif not args.quiet:

@@ -27,6 +27,18 @@ ln -s "$PWD/bin/cairn" ~/.local/bin/cairn     # nothing to pip install
 
 Needs Python 3.9+ and, for shadow mode, `bd` on PATH.
 
+On native Windows there is no symlink to make: put the checkout's `bin` directory on `PATH`.
+
+```powershell
+[Environment]::SetEnvironmentVariable("Path", "C:\path\to\cairn\bin;" + [Environment]::GetEnvironmentVariable("Path", "User"), "User")
+```
+
+cmd and PowerShell then run `bin\cairn.cmd`, which finds Python through the `py` launcher or `python`.
+Git Bash runs `bin/cairn` itself and needs a `python3` on `PATH`; the python.org installer makes only
+`python.exe`, so there use `alias cairn='cairn.cmd'` or copy `python.exe` to `python3.exe`. **A text of
+several lines does not survive `cairn.cmd`**: cmd ends a command at the first line break. Give it as
+a file (`--body-file F`) or from Git Bash with `python3`.
+
 ## Use
 
 ```bash

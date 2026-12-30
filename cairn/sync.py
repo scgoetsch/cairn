@@ -36,7 +36,7 @@ from typing import List, NamedTuple, Optional, Tuple
 
 from .queries import event_object, events_lines, go_json
 from .store import (DB_FILENAME, StoreError, db_path, get_meta, load_config, open_db, open_writable,
-                    place)
+                    place, replace)
 
 EXPORTS_DIRNAME = ".beads"            # where they lived before 0.7.0 (bd's directory)
 ISSUES, MEMORIES, ALLOCATOR, EVENTS = "issues.jsonl", "memories.jsonl", "allocator.json", "events.jsonl"
@@ -483,7 +483,7 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
 
 
 def _remove_abandoned(store_dir: Path) -> None:
-    """Rebuilds that a killed sync left behind. An hour is far beyond any running one."""
+    """Rebuilds and copies that a killed sync left behind. An hour is far beyond any running one."""
     for left in store_dir.glob(f"{DB_FILENAME}.sync-*"):
         with contextlib.suppress(OSError):
             if time.time() - left.stat().st_mtime > 3600:
@@ -516,6 +516,7 @@ def _swap_in(path: Path, fresh: Path, judged: Optional[Judged]) -> Optional[Path
         if _judged(conn, path) != judged:              # so the copy, too, is of what was judged
             raise StoreError("a write landed while the store was being rebuilt; run `cairn sync` again")
         _copy_content(conn)
+        backup = _keep(path, backup)                   # under the write lock, so no other sync names one
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
@@ -529,14 +530,19 @@ def _swap_in(path: Path, fresh: Path, judged: Optional[Judged]) -> Optional[Path
     return backup
 
 
+def _keep(path: Path, backup: Path) -> Path:
+    """Give the finished copy the name it is kept under."""
+    kept = path.with_name(f"{path.name}.before-sync-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
+    if kept.exists():
+        kept = kept.with_name(f"{kept.name}-{uuid.uuid4().hex[:8]}")
+    replace(backup, kept)
+    return kept
+
+
 def _backup(path: Path) -> Path:
-    """A copy of the store as it is now, its -wal included, that no other sync writes to."""
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    backup = path.with_name(f"{path.name}.before-sync-{stamp}")
-    try:
-        backup.open("xb").close()                      # claims the name
-    except FileExistsError:
-        backup = backup.with_name(f"{backup.name}-{uuid.uuid4().hex[:8]}")
+    """A copy of the store as it is now, its -wal included. Until the swap is about to commit it has
+    the name of a rebuild, so that `_remove_abandoned` finds it when this sync is killed."""
+    backup = path.with_name(f"{path.name}.sync-{os.getpid()}-{uuid.uuid4().hex[:8]}-backup")
     try:
         with contextlib.closing(open_db(path)) as source, contextlib.closing(sqlite3.connect(str(backup))) as dest:
             source.commit()                            # backup() starts its own read
@@ -550,7 +556,9 @@ def _backup(path: Path) -> Path:
 
 def _copy_content(conn: sqlite3.Connection) -> None:
     """Make `main` hold what the attached `fresh` holds, schema and row order included (rowid is
-    the order of the history). Dropping a table fires no trigger, so the append-only events go too."""
+    the order of the history). Dropping a table fires no trigger, so the append-only events go too.
+    For ordinary tables, indexes and triggers only: a schema with a view, a WITHOUT ROWID table or
+    AUTOINCREMENT needs more here, and CopySchemaTest fails until it has it."""
     def quoted(name: str) -> str:
         return '"' + name.replace('"', '""') + '"'
     tables = "SELECT name, sql FROM {}.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite~_%' ESCAPE '~'"

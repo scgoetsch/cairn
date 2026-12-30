@@ -581,19 +581,22 @@ class Writer:
             changes["assignee"] = None
             self._set(now, row, changes)
 
-    def label(self, issue_id: str, label: str, *, add: bool) -> bool:
-        """Add or remove one label; False when nothing changed."""
-        if not label.strip():
+    def label(self, issue_ids: Sequence[str], labels: Sequence[str], *, add: bool) -> List[Tuple[str, str, bool]]:
+        """Add or remove every label on every issue, all or nothing; (issue, label, whether it changed)."""
+        if not all(label.strip() for label in labels):
             raise WriteRefused("an empty label")
+        out = []
         with self.transaction() as now:
-            self._issue(issue_id)
-            cur = self.conn.execute(
-                "INSERT OR IGNORE INTO labels(issue_id, label) VALUES (?, ?)" if add else
-                "DELETE FROM labels WHERE issue_id = ? AND label = ?", (issue_id, label))
-            if not cur.rowcount:
-                return False
-            self._label_event(now, issue_id, "label_added" if add else "label_removed", label)
-        return True
+            for issue_id in issue_ids:
+                self._issue(issue_id)
+                for label in labels:
+                    changed = bool(self.conn.execute(
+                        "INSERT OR IGNORE INTO labels(issue_id, label) VALUES (?, ?)" if add else
+                        "DELETE FROM labels WHERE issue_id = ? AND label = ?", (issue_id, label)).rowcount)
+                    if changed:
+                        self._label_event(now, issue_id, "label_added" if add else "label_removed", label)
+                    out.append((issue_id, label, changed))
+        return out
 
     def defer(self, issue_id: str, until: Optional[str] = None, *, force: bool = False) -> None:
         """Without a date the issue is parked until `undefer`, as in bd."""

@@ -1,2 +1,4 @@
 # compared byte for byte with their checksums (tests/contract/manifest.json)
 tests/contract/** -text
+# cmd needs CRLF to find a goto label reliably
+*.cmd text eol=crlf

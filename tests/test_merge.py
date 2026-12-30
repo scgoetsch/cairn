@@ -21,13 +21,15 @@ GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAM
 
 
 class MergeCase(StoreCase):
+    clone = ("clone", "-q")
+
     def setUp(self) -> None:
         super().setUp()
         os.environ.pop("BEADS_ACTOR", None)
         self.origin = self.workspace / "origin.git"
         self.a, self.b = self.workspace / "a", self.workspace / "b"
         self.git(self.workspace, "init", "-q", "--bare", "-b", "main", str(self.origin))
-        self.git(self.workspace, "clone", "-q", str(self.origin), str(self.a))
+        self.git(self.workspace, *self.clone, str(self.origin), str(self.a))
         self.ok(self.a, "init", "--prefix", "t")
         self.shared = self.w(self.a, "create", "--silent", "--title", "shared work", "-d", "base text")
         self.parent = self.w(self.a, "create", "--silent", "--title", "an epic")
@@ -35,7 +37,7 @@ class MergeCase(StoreCase):
         self.w(self.a, "remember", "--key", "k", "a memory both clones carry")
         self.commit(self.a, "base")
         self.git(self.a, "push", "-q", "origin", "main")
-        self.git(self.workspace, "clone", "-q", str(self.origin), str(self.b))
+        self.git(self.workspace, *self.clone, str(self.origin), str(self.b))
         self.ok(self.b, "sync")
 
     # -- helpers --
@@ -274,6 +276,15 @@ class CleanMergeTest(MergeCase):
         self.assertIn("Would merge", out)
         self.assertEqual((self.b / ".cairn" / "cairn.db").read_bytes(), before)
         self.assertNotEqual(self.git(self.b, "ls-files", "-u").stdout, "")
+
+
+class CrlfMergeTest(CleanMergeTest):
+    """All of the above again, in checkouts whose files git gave CRLF."""
+    clone = ("clone", "-q", "-c", "core.autocrlf=true")
+
+    def test_git_gave_every_tracked_file_crlf(self):
+        for name in (*FILES, "config.json"):
+            self.assertIn(b"\r\n", (self.b / ".cairn" / name).read_bytes(), name)
 
 
 class RefusedMergeTest(MergeCase):

@@ -399,7 +399,11 @@ class Bd14Test(WritableCase):
         a, b = self.new("a"), self.new("b", "--parent", self.new("p"))
         self.w("label", "add", a, b, "x,y")
         self.w("label", "remove", a, "y")
-        self.refused("label", "add", a, "typo", "z")               # `typo` is read as an id
+        events = self.cli("export", "--events")[1]
+        code, _, err = self.cli("label", "add", a, "typo", "z", "--actor", "alice")      # `typo` is read as an id
+        self.assertNotEqual(code, 0)
+        self.assertIn("comma-separated", err)
+        self.assertEqual(self.cli("export", "--events")[1], events)                      # and `a` got no `z`
         self.assertEqual(json.loads(self.cli("label", "list", a, "--json")[1]), ["x"])
         self.assertEqual(json.loads(self.cli("label", "list-all", "--json")[1]),
                          [{"label": "x", "count": 2}, {"label": "y", "count": 1}])
