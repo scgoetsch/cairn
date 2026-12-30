@@ -7,6 +7,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 from typing import List
 
@@ -956,7 +957,8 @@ class GitHooksTest(Helpers):
         super().setUp()
         hooks = self.workspace / "hooks"
         hooks.mkdir()
-        run = f'PATH="{Path(__file__).resolve().parent.parent / "bin"}:$PATH"; export PATH\n'
+        launcher = Path(__file__).resolve().parent.parent / "bin" / "cairn"
+        run = f'cairn() {{ "{Path(sys.executable).as_posix()}" "{launcher.as_posix()}" "$@"; }}\n'
         for name, body in (("pre-commit", 'cairn merge --staged 2>/dev/null && exit 0\n'
                                           'case $(cairn sync --status) in equal*) exit 0;; esac\nexit 1\n'),
                            ("post-checkout", "cairn sync >&2 || :\n"), ("post-merge", "cairn sync >&2 || :\n"),

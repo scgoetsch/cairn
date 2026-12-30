@@ -160,7 +160,8 @@ class RejectTest(StoreCase):
 
 class WarningTest(StoreCase):
     def test_unsupported_row_type_is_reported_not_dropped_silently(self):
-        _, report = self.build([issue("t-a"), {"_type": "gate", "id": "g-1"}])
+        conn, report = self.build([issue("t-a"), {"_type": "gate", "id": "g-1"}])
+        conn.close()                           # Windows cannot replace an open file
         self.assertEqual(report.losses,
                          ["1 row(s) of unsupported _type 'gate' were not imported"])
         self.assertEqual(report.warnings, [])

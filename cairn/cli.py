@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import errno
 import importlib
 import json
 import os
@@ -27,7 +28,7 @@ from typing import Any, Dict, List, Optional, Sequence
 from . import PROG, __version__, cues, links, sync as syncmod, timeutil
 from .queries import (LINKED_OMITS, allocator_seed, Snapshot, check, events_lines, export_lines,
                       history_events, memories, recall, stats)
-from .store import (write_lf, GITIGNORE, SCHEMA_VERSION, STORE_DIRNAME, StoreError, db_path, find_store_dir,
+from .store import (replace, write_lf, GITIGNORE, SCHEMA_VERSION, STORE_DIRNAME, StoreError, db_path, find_store_dir,
                     get_meta, init_store, load_config, migrate, nearest_store_dir, open_db, open_writable)
 
 
@@ -672,7 +673,7 @@ def cmd_export(args, start: Path) -> int:
     temp = target.with_name(f"{target.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
     try:
         write_lf(temp, text)
-        os.replace(temp, target)
+        replace(temp, target)
     finally:
         if temp.exists():
             temp.unlink()
@@ -1917,6 +1918,20 @@ def _first_verb(argv: Sequence[str]) -> Optional[str]:
     return None
 
 
+def _reader_gone(exc: OSError) -> bool:
+    """Whether stdout's reader closed the pipe. Windows calls that EINVAL, as it does other things: there
+    it counts only when what is still buffered cannot be written either."""
+    if isinstance(exc, BrokenPipeError):
+        return True
+    if os.name != "nt" or exc.errno != errno.EINVAL or exc.filename is not None:
+        return False
+    try:
+        sys.stdout.flush()
+    except OSError:
+        return True
+    return False
+
+
 def _plain_verb(argv: Sequence[str]) -> Optional[str]:
     """The verb, when nothing but -C DIR and --json comes before it; None when argparse has to see
     every verb to answer (--help, an unknown verb, an abbreviated or misspelt option)."""
@@ -1967,7 +1982,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except writermod.WriteConflict as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return 1
-    except BrokenPipeError:
+    except OSError as exc:
+        if not _reader_gone(exc):
+            print(f"{PROG}: error: {type(exc).__name__}: {exc}", file=sys.stderr)
+            return 2
         # The reader closed the pipe (`| head`). End quietly, as a process killed by SIGPIPE does
         # and bd does: exit 141. Point stdout at /dev/null so the interpreter's final flush of
         # what is still buffered does not print "Exception ignored ... BrokenPipeError".
@@ -1976,7 +1994,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except (OSError, ValueError):          # stdout is not a file (a test's capture)
             pass
         return 141
-    except (OSError, sqlite3.Error) as exc:
+    except sqlite3.Error as exc:
         print(f"{PROG}: error: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
     except Exception as exc:        # broad on purpose: see the exit-code note at the top

@@ -6,6 +6,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -64,8 +65,10 @@ class StoreCase(unittest.TestCase):
 
     def build(self, rows: List[Dict[str, Any]], **sources: Any):
         export = write_jsonl(self.workspace / "export.jsonl", rows)
+        if os.name == "nt" and hasattr(self, "_built"):
+            self._built.close()                # an open file cannot be replaced there
         report = build_store(db_path(self.store_dir), export, **sources)
-        conn = open_db(db_path(self.store_dir))
+        self._built = conn = open_db(db_path(self.store_dir))
         self.addCleanup(conn.close)
         return conn, report
 

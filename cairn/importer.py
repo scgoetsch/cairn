@@ -34,7 +34,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, 
 
 from . import links, timeutil
 from .queries import DEP_ORDERS, EXPORT_KEY_ORDER, export_lines
-from .store import sqlite_uri, STATUSES, StoreError, create_db, open_writable, place
+from .store import replace, sqlite_uri, STATUSES, StoreError, create_db, open_writable, place
 
 ISSUE_COLUMNS = (
     "id", "title", "description", "design", "acceptance_criteria", "notes",
@@ -603,7 +603,7 @@ def build_store(target: Path, export_path: Path, **sources: Any) -> ImportReport
         report = import_into(conn, export_path, **sources)
         conn.close()
         conn = None
-        os.replace(temp, target)
+        replace(temp, target)
         return report
     finally:
         if conn is not None:

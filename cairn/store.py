@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
@@ -300,6 +301,17 @@ def sqlite_uri(path: Path, mode: str) -> str:
     ssl, 10 to 15 ms on every verb (workspace-fbwp). Only %, ? and # mean something in such a URI."""
     name = path.resolve().as_posix().replace("%", "%25").replace("?", "%3f").replace("#", "%23")
     return f"file://{'' if name.startswith('/') else '/'}{name}?mode={mode}"      # file:///C:/... on Windows
+
+
+def replace(source, target) -> None:
+    """os.replace. Windows refuses while any process has `target` open, if only to read or scan it, so
+    there it is tried again for two seconds."""
+    for _ in range(20 if os.name == "nt" else 0):
+        try:
+            return os.replace(source, target)
+        except PermissionError:
+            time.sleep(0.1)
+    return os.replace(source, target)
 
 
 def write_lf(path: Path, text: str) -> None:

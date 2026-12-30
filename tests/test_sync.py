@@ -177,6 +177,7 @@ class SyncTest(SyncCase):
             open_writable(path)
         self.assertFalse(os.path.exists(path))
 
+    @unittest.skipIf(os.name == "nt", "Windows refuses to move an open store")
     def test_a_write_that_waited_on_the_replaced_file_is_refused(self):
         self.started()
         self.ok(self.b, "sync")
@@ -458,8 +459,8 @@ class ExportsInTheStoreDirectoryTest(SyncCase):
         blob = subprocess.run(["git", "hash-object", "-w", ".cairn/allocator.json"], cwd=self.b,
                               check=True, capture_output=True, encoding="utf-8").stdout.strip()
         index = "".join(f"100644 {blob} {stage}\t.cairn/allocator.json\n" for stage in (1, 2, 3))
-        subprocess.run(["git", "update-index", "--index-info"], cwd=self.b, input=index,
-                       check=True, encoding="utf-8")
+        subprocess.run(["git", "update-index", "--index-info"], cwd=self.b,
+                       input=index.encode("utf-8"), check=True)      # bytes: text would end in \r\n on Windows
         self.assertEqual(syncmod.unmerged(self.b / ".cairn"), [".cairn/allocator.json"])
 
     def test_beads_is_read_while_the_store_directory_has_none(self):

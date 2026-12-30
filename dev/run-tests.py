@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""The suite, one process per test class, as many at a time as there are cores: about a quarter of
+"""The suite, one process per test class (big classes in parts), as many at a time as there are cores: about a quarter of
 the time of `python3 -m unittest discover`. Prints the output of the classes that failed.
 
     python3 dev/run-tests.py [MODULE ...]      # e.g. test_sync test_merge; all without arguments
@@ -18,6 +18,7 @@ import sys
 import time
 from pathlib import Path
 
+PART = 6             # tests in one process: a merge test takes 20 s on a Windows CI machine
 ROOT = Path(__file__).resolve().parent.parent
 ENV = {**os.environ, "PYTHONWARNDEFAULTENCODING": "1"}
 if sys.version_info >= (3, 10):
@@ -26,15 +27,23 @@ if sys.version_info >= (3, 10):
 
 def classes(module: str):
     source = (ROOT / "tests" / f"{module}.py").read_text(encoding="utf-8")
-    found = [(m.group(1), len(re.findall(r"^    def test_", body, re.M))) for m, body in
+    found = [(m.group(1), re.findall(r"^    def (test_\w+)", body, re.M)) for m, body in
              ((m, source[m.end():].split("\nclass ")[0]) for m in re.finditer(r"^class (\w+)\(.*\):", source, re.M))]
-    return [(f"{module}.{name}", tests) for name, tests in found if tests]
+    parts = []
+    for name, tests in found:
+        if len(tests) <= PART:
+            parts += [((f"{module}.{name}",), len(tests))] if tests else []
+        else:
+            parts += [(tuple(f"{module}.{name}.{t}" for t in tests[i:i + PART]), len(tests[i:i + PART]))
+                      for i in range(0, len(tests), PART)]
+    return parts
 
 
-def run(module: str):
+def run(part):
+    module = part[0] + (f" and {len(part) - 1} more" if len(part) > 1 else "")
     begun = time.monotonic()
     try:
-        done = subprocess.run([sys.executable, "-m", "unittest", "-v", f"tests.{module}"], cwd=ROOT, env=ENV,
+        done = subprocess.run([sys.executable, "-m", "unittest", "-v", *(f"tests.{t}" for t in part)], cwd=ROOT, env=ENV,
                               check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=600)
         code, output = done.returncode, done.stdout
     except subprocess.TimeoutExpired as exc:
@@ -57,7 +66,7 @@ def main() -> int:
                 failed.append((module, output))
     for module, output in failed:
         print(f"\n===== {module}\n{output}")
-    print(f"{ran} tests in {len(modules)} classes; failed: {', '.join(m for m, _ in failed) or 'none'}")
+    print(f"{ran} tests in {len(modules)} processes; failed: {', '.join(m for m, _ in failed) or 'none'}")
     return 1 if failed else 0
 
 

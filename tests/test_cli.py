@@ -6,10 +6,12 @@ import os
 import subprocess
 import sys
 import tempfile
+import unittest
 from pathlib import Path
+from unittest import mock
 
 from cairn import cli as cli_module
-from cairn.store import STORE_DIRNAME, find_store_dir
+from cairn.store import STORE_DIRNAME, find_store_dir, replace
 
 from .helpers import StoreCase, child, dep, issue, with_deps
 
@@ -242,7 +244,7 @@ class DiscoveryTest(StoreCase):
 
     def test_store_path_with_uri_metacharacters(self):
         import shutil
-        odd = self.workspace / "we ird#dir?x%41" / "project"
+        odd = self.workspace / ("we ird#dir%41" if os.name == "nt" else "we ird#dir?x%41") / "project"
         odd.mkdir(parents=True)
         shutil.copytree(self.store_dir, odd / STORE_DIRNAME)
         code, out, err = self.cli("stats", "--json", cwd=odd)
@@ -359,3 +361,26 @@ class SqliteUriTest(StoreCase):
                     self.assertEqual(code, 0, err)
                 self.assertEqual(self.cli("count", cwd=home)[1].strip(), "1")
         self.assertEqual(sorted(p.name for p in self.workspace.iterdir()), sorted(names))
+
+
+class WindowsReplaceTest(unittest.TestCase):
+    """What Windows does to os.replace, played by a stub."""
+
+    def attempt(self, name, failures):
+        calls = []
+
+        def refuse(*_args):
+            calls.append(1)
+            if len(calls) <= failures:
+                raise PermissionError(5, "Access is denied")
+        with mock.patch("cairn.store.os", mock.Mock(replace=refuse)) as fake, mock.patch("cairn.store.time.sleep"):
+            fake.name = name
+            replace("a", "b")
+        return len(calls)
+
+    def test_a_file_open_for_a_moment_is_waited_for_on_windows_only(self):
+        self.assertEqual(self.attempt("nt", 3), 4)
+        with self.assertRaises(PermissionError):
+            self.attempt("nt", 1000)
+        with self.assertRaises(PermissionError):
+            self.attempt("posix", 1)

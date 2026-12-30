@@ -1,0 +1,2 @@
+# compared byte for byte with their checksums (tests/contract/manifest.json)
+tests/contract/** -text

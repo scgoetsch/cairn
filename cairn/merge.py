@@ -67,7 +67,7 @@ from . import sync as syncmod
 from . import timeutil
 from .importer import SourceError, build_writable, detect_dep_order
 from .queries import DEFAULT_DEP_ORDER, DEP_ORDERS, allocator_seed, check, events_lines, export_lines, go_json
-from .store import DB_FILENAME, StoreError, db_path, get_meta, load_config, open_db
+from .store import DB_FILENAME, StoreError, db_path, get_meta, load_config, open_db, replace
 
 MISSING = object()
 OPERATIONS = (("REBASE_HEAD", "rebase"), ("MERGE_HEAD", "merge"), ("CHERRY_PICK_HEAD", "cherry-pick"))
@@ -686,7 +686,7 @@ def _write_files(store_dir: Path, where: str, checkout: Path, out: Dict[str, str
             with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as fh:
                 fh.write(text)
             os.chmod(tmp, 0o644)
-            os.replace(tmp, store_dir / name)
+            replace(tmp, store_dir / name)
         except BaseException:
             if os.path.exists(tmp):
                 os.unlink(tmp)
