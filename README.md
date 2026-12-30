@@ -785,6 +785,15 @@ are written by hand and which rejects any query whose flags differ from the
 expected ones, so the shadow diff is tested for failing as well as passing.
 
 ```bash
+python3 dev/sync-stress.py 150            # --control: the 0.13.0 swap, which loses writes
+```
+
+runs writers, a reader and two `cairn sync` on one store that is behind, round after
+round, and fails when a write that returned is not in the store afterwards. The suite
+runs it for six seconds; CI (`.github/workflows/ci.yml`) for 150 on Linux, macOS and
+Windows, where the whole suite runs on Linux only.
+
+```bash
 CAIRN_TEST_WITH_BD=1 python3 -m unittest tests.test_bd_integration
 ```
 
