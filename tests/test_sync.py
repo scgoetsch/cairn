@@ -647,7 +647,8 @@ class LeftoverTest(SyncCase):
             db.unlink()
         importer.build_store(db, self.b / ".beads" / "issues.jsonl")
         before = db.read_bytes()
-        code, _, err = self.cli("sync", cwd=self.b)
+        with mock.patch.object(importer, "build_writable", side_effect=AssertionError("rebuilt")):
+            code, _, err = self.cli("sync", cwd=self.b)
         self.assertEqual(code, 2)
         self.assertIn("read-only shadow", err)
         self.assertEqual(db.read_bytes(), before)

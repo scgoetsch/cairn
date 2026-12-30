@@ -19,6 +19,7 @@ import json
 import os
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import uuid
@@ -848,14 +849,14 @@ def cmd_shadow(args, start: Path) -> int:
 def git_config(key: str, start: Path) -> Optional[str]:
     try:
         proc = subprocess.run(["git", "config", key], cwd=start, capture_output=True,
-                              encoding="utf-8", timeout=5)
+                              encoding="utf-8", errors="replace", timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return proc.stdout.strip() or None
 
 
 def resolve_actor(args, start: Path, *, claim: bool = False) -> str:
-    """--actor, else BEADS_ACTOR, else (not for a claim) git user.name, else $USER.
+    """--actor, else BEADS_ACTOR, else (not for a claim) git user.name, else the login name.
     A claim needs a session's own name: bd's fallback to git user.name makes every
     session the same claimant, and the compare-and-swap then protects nothing."""
     actor = getattr(args, "actor", None) or os.environ.get("BEADS_ACTOR")
@@ -863,7 +864,8 @@ def resolve_actor(args, start: Path, *, claim: bool = False) -> str:
         return actor
     if claim:
         raise Refused("a claim needs an actor: set BEADS_ACTOR or pass --actor")
-    return git_config("user.name", start) or os.environ.get("USER") or ""
+    return (git_config("user.name", start) or os.environ.get("USER")
+            or os.environ.get("USERNAME") or "")                       # USERNAME: Windows
 
 
 def open_writer(args, start: Path, *, claim: bool = False) -> writermod.Writer:
@@ -1136,6 +1138,8 @@ def read_text_arg(path: Optional[str]) -> Optional[str]:
     if path is None:
         return None
     if path == "-":
+        if os.name == "nt" and hasattr(sys.stdin, "reconfigure"):
+            sys.stdin.reconfigure(encoding="utf-8")            # else the code page, as no file here is
         return sys.stdin.read()
     try:
         return Path(path).read_text(encoding="utf-8")
@@ -1920,13 +1924,16 @@ def _first_verb(argv: Sequence[str]) -> Optional[str]:
 
 def _reader_gone(exc: OSError) -> bool:
     """Whether stdout's reader closed the pipe. Windows calls that EINVAL, as it does other things: there
-    it counts only when what is still buffered cannot be written either."""
+    it counts only when stdout is a pipe that takes nothing any more."""
     if isinstance(exc, BrokenPipeError):
         return True
     if os.name != "nt" or exc.errno != errno.EINVAL or exc.filename is not None:
         return False
     try:
-        sys.stdout.flush()
+        fd = sys.stdout.fileno()
+        if not stat.S_ISFIFO(os.fstat(fd).st_mode):
+            return False
+        os.write(fd, b"\n")
     except OSError:
         return True
     return False
@@ -1976,12 +1983,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         code = args.func(args, start)
         sys.stdout.flush()      # a reader that went away surfaces here, not at interpreter exit
         return code
-    except (StoreError, importer.SourceError, shadow.BdError, Refused, writermod.WriteRefused) as exc:
+    except (StoreError, Refused) as exc:
         print(f"{PROG}: error: {exc}", file=sys.stderr)
         return 2
-    except writermod.WriteConflict as exc:
-        print(f"{PROG}: {exc}", file=sys.stderr)
-        return 1
     except OSError as exc:
         if not _reader_gone(exc):
             print(f"{PROG}: error: {type(exc).__name__}: {exc}", file=sys.stderr)
@@ -1997,6 +2001,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except sqlite3.Error as exc:
         print(f"{PROG}: error: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
+    # Named last: naming them imports their modules, which `cairn cue` outside any store must not pay for.
+    except (importer.SourceError, shadow.BdError, writermod.WriteRefused) as exc:
+        print(f"{PROG}: error: {exc}", file=sys.stderr)
+        return 2
+    except writermod.WriteConflict as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 1
     except Exception as exc:        # broad on purpose: see the exit-code note at the top
         if os.environ.get("CAIRN_DEBUG"):
             raise

@@ -292,15 +292,21 @@ class LauncherTest(StoreCase):
         # before the process starts, so the first write fails every time.
         self.build(ROWS)
         launcher = Path(__file__).resolve().parents[1] / "bin" / "cairn"
-        read_end, write_end = os.pipe()
-        os.close(read_end)
-        try:
-            proc = subprocess.run([sys.executable, str(launcher), "--json", "list", "--all"],
-                                  cwd=self.workspace, stdout=write_end, stderr=subprocess.PIPE,
-                                  encoding="utf-8")
-        finally:
-            os.close(write_end)
-        self.assertEqual((proc.returncode, proc.stderr), (141, ""))
+        def closed(*python):
+            read_end, write_end = os.pipe()
+            os.close(read_end)
+            try:
+                proc = subprocess.run([sys.executable, *python, str(launcher), "--json", "list", "--all"],
+                                      cwd=self.workspace, stdout=write_end, stderr=subprocess.PIPE,
+                                      encoding="utf-8")
+            finally:
+                os.close(write_end)
+            self.assertEqual((proc.returncode, proc.stderr), (141, ""))
+        closed()
+        closed("-u")
+        # more than the buffer holds: the write itself fails and leaves nothing to flush
+        self.build([issue(f"t-{n}", description="x" * 500) for n in range(100)])
+        closed()
 
 
 class StartupTest(StoreCase):
@@ -334,23 +340,68 @@ class StartupTest(StoreCase):
 
     def test_read_verbs_do_not_load_what_only_other_verbs_need(self):
         self.assertEqual(self.cli("init", "--prefix", "t")[0], 0)
-        self.assertEqual(self.cli("create", "--title", "one", "--actor", "a")[0], 0)
+        made = self.cli("create", "--silent", "--title", "one", "--actor", "a")[1].strip()
+        nowhere = tempfile.TemporaryDirectory()
+        self.addCleanup(nowhere.cleanup)
         # urllib.request: Path.as_uri imports it, and http and ssl with it, to quote one path
         heavy = ("shadow", "doltseed", "dolthistory", "merge", "importer", "writer", "memgraph")
-        for argv in (["cue", "--running", "ls"], ["show", "t-1"], ["list"], ["memories"], ["export", "--all"]):
-            code = (f"import sys; from cairn import cli; cli.main({['-C', str(self.workspace), *argv]!r}); "
-                    f"print([m for m in {heavy!r} if 'cairn.' + m in sys.modules] + "
+        here = str(self.workspace)
+        for argv, where, expected in ((["cue", "--running", "ls"], here, 0), (["show", made], here, 0),
+                                      (["list"], here, 0), (["memories"], here, 0), (["export", "--all"], here, 0),
+                                      (["cue", "--running", "ls"], nowhere.name, 2)):
+            code = (f"import sys; from cairn import cli; code = cli.main({['-C', where, *argv]!r}); "
+                    f"print(code, [m for m in {heavy!r} if 'cairn.' + m in sys.modules] + "
                     f"[m for m in ('urllib.request', 'ssl') if m in sys.modules], file=sys.stderr)")
             done = subprocess.run([sys.executable, "-c", code], capture_output=True, encoding="utf-8",
                                   cwd=Path(cli_module.__file__).parent.parent, check=False)
-            with self.subTest(argv[0]):
-                self.assertEqual(done.stderr.strip().splitlines()[-1:], ["[]"], done.stderr)
+            with self.subTest(argv[0], where=where):
+                self.assertEqual(done.stderr.strip().splitlines()[-1:], [f"{expected} []"], done.stderr)
+
+
+class BytesTest(StoreCase):
+    """The same bytes on every platform; reading them back as text would hide a \\r\\n."""
+
+    def raw(self, *argv, stdin=b"", env=None):
+        done = subprocess.run([sys.executable, str(Path(cli_module.__file__).parent.parent / "bin" / "cairn"), *argv],
+                              cwd=self.workspace, input=stdin, capture_output=True, check=False,
+                              env={**os.environ, "BEADS_ACTOR": "a", **(env or {})})
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout
+
+    def test_what_cairn_writes_has_no_carriage_return(self):
+        self.raw("init", "--prefix", "t")
+        self.raw("create", "--title", "Größe → 5 €")
+        self.raw("remember", "--key", "k", "body")
+        for flags in (["--all", "--include-memories"], ["--events"], ["--allocator"]):
+            with self.subTest(flags):
+                self.raw("export", *flags, "-o", "out")
+                written = (self.workspace / "out").read_bytes()
+                self.assertTrue(written.endswith(b"\n"))
+                self.assertNotIn(b"\r", written)
+                self.assertEqual(self.raw("export", *flags), written)
+        for name in (".gitignore", "config.json"):
+            self.assertNotIn(b"\r", (self.store_dir / name).read_bytes(), name)
+
+    def test_text_from_a_pipe_is_utf8(self):
+        self.raw("init", "--prefix", "t")
+        made = self.raw("create", "--silent", "--title", "one", "--body-file", "-",
+                        stdin="Größe → 5 €".encode("utf-8")).decode().strip()
+        shown = json.loads(self.raw("--json", "show", made).decode("utf-8"))
+        self.assertEqual(shown[0]["description"], "Größe → 5 €")
+
+    def test_a_git_name_in_another_encoding_is_no_crash(self):
+        config = self.workspace / "gitconfig"
+        config.write_bytes(b"[user]\n\tname = J\xf6rg\n")
+        self.raw("init", "--prefix", "t")
+        self.raw("create", "--title", "one", env={"BEADS_ACTOR": "", "GIT_CONFIG_GLOBAL": str(config)})
 
 
 class SqliteUriTest(StoreCase):
     def test_a_store_under_any_name_opens_and_no_other_file_appears(self):
         names = ["plain", "with space", "100%", "%41", "a#b", "Größe €", "a&b=c;d", "it's"]
         if os.name != "nt":                           # not allowed in a Windows file name
+            if sys.platform.startswith("linux"):
+                names.append(os.fsdecode(b"not utf-8 \x80"))
             names += ["what?", "a?mode=rwc", 'q"q', "back\\slash"]
         for name in names:
             with self.subTest(name):

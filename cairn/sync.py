@@ -102,7 +102,7 @@ def merging(store_dir: Path) -> bool:
     """A merge is in progress in the checkout beside the store."""
     try:
         out = subprocess.run(["git", "-C", str(store_dir.parent), "rev-parse", "-q", "--verify",
-                              "MERGE_HEAD"], capture_output=True, encoding="utf-8", timeout=10)
+                              "MERGE_HEAD"], capture_output=True, timeout=10)
     except (OSError, subprocess.SubprocessError):
         return False
     return out.returncode == 0
@@ -111,7 +111,7 @@ def merging(store_dir: Path) -> bool:
 def _git_out(store_dir: Path, *args: str) -> Optional[str]:
     try:
         out = subprocess.run(["git", "-C", str(store_dir.parent), *args], capture_output=True,
-                             encoding="utf-8", timeout=30)
+                             encoding="utf-8", errors="surrogateescape", timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
     return out.stdout if out.returncode == 0 else None
@@ -376,7 +376,7 @@ def unmerged(store_dir: Path) -> List[str]:
     try:
         out = subprocess.run(["git", "-C", str(checkout), "ls-files", "-u", "--", store_dir.name,
                               EXPORTS_DIRNAME],
-                             capture_output=True, encoding="utf-8", timeout=10)
+                             capture_output=True, encoding="utf-8", errors="surrogateescape", timeout=10)
     except (OSError, subprocess.SubprocessError):
         return []
     return sorted({line.split("\t", 1)[-1] for line in out.stdout.splitlines() if "\t" in line})

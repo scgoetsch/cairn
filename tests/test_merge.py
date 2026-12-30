@@ -170,6 +170,8 @@ class CleanMergeTest(MergeCase):
         self.assertEqual(code, 0, err)
         self.assertIn("Merged (merge", out)
         self.assertEqual(self.git(self.b, "ls-files", "-u").stdout, "")     # conflicts resolved
+        for name in ("issues.jsonl", "memories.jsonl", "allocator.json", "events.jsonl"):
+            self.assertNotIn(b"\r", (syncmod.exports_dir(self.b / ".cairn") / name).read_bytes(), name)
         self.assertIn("a git merge is under way", self.cli("create", "--title", "x", "--actor", "bob", cwd=self.b)[2])
         self.land(self.b)
         self.check_disjoint(made)
