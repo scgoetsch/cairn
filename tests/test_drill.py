@@ -56,7 +56,7 @@ class Side:
             env["PYTHONPATH"] = str(REPO)
             if actor:
                 cmd += ["--actor", actor]
-        proc = subprocess.run(cmd, cwd=self.root, env=env, capture_output=True, text=True)
+        proc = subprocess.run(cmd, cwd=self.root, env=env, capture_output=True, encoding="utf-8")
         if check and proc.returncode != 0:
             raise AssertionError(f"{self.kind} {' '.join(argv)}: {proc.stderr or proc.stdout}")
         return proc.returncode, proc.stdout, proc.stderr
@@ -93,7 +93,7 @@ class Side:
 
 
 def sh(cwd: Path, *argv: str) -> str:
-    proc = subprocess.run(argv, cwd=cwd, capture_output=True, text=True)
+    proc = subprocess.run(argv, cwd=cwd, capture_output=True, encoding="utf-8")
     if proc.returncode != 0:
         raise AssertionError(f"{' '.join(argv)}: {proc.stderr or proc.stdout}")
     return proc.stdout
@@ -263,7 +263,7 @@ class RoundTripTest(unittest.TestCase):
         sh(again, "git", "init", "-q", ".")
         proc = subprocess.run([sys.executable, "-m", "cairn", "init", "-p", "t", "--from",
                                str(reexport), "--json"], cwd=again, env=env,
-                              capture_output=True, text=True)
+                              capture_output=True, encoding="utf-8")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIs(json.loads(proc.stdout)["byte_identical"], True)
 

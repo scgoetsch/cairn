@@ -48,8 +48,8 @@ def cairn(cwd, *argv, ok=True):
 def refresh(clone: Path):
     rows = cairn(clone, "export", "--all").stdout.splitlines()
     d = clone / ".cairn"
-    (d / "issues.jsonl").write_text("".join(r + "\n" for r in rows if '"_type":"memory"' not in r))
-    (d / "memories.jsonl").write_text("".join(r + "\n" for r in rows if '"_type":"memory"' in r))
+    (d / "issues.jsonl").write_text("".join(r + "\n" for r in rows if '"_type":"memory"' not in r), encoding="utf-8")
+    (d / "memories.jsonl").write_text("".join(r + "\n" for r in rows if '"_type":"memory"' in r), encoding="utf-8")
     cairn(clone, "export", "--allocator", "-o", str(d / "allocator.json"))
     cairn(clone, "export", "--events", "-o", str(d / "events.jsonl"))
 
@@ -67,7 +67,7 @@ def setup(tmp: Path, source: Path):
     (a / ".cairn").mkdir()
     for f in FILES + ("config.json",):
         shutil.copyfile(source / ".cairn" / f, a / ".cairn" / f)
-    (a / ".cairn" / ".gitignore").write_text("*\n!.gitignore\n!config.json\n" + "".join(f"!{f}\n" for f in FILES))
+    (a / ".cairn" / ".gitignore").write_text("*\n!.gitignore\n!config.json\n" + "".join(f"!{f}\n" for f in FILES), encoding="utf-8")
     cairn(a, "sync")
     run(a, "git", "add", ".cairn")
     run(a, "git", "commit", "-q", "-m", "base")

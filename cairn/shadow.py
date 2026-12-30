@@ -94,7 +94,7 @@ def run_bd(args: List[str], cwd: Path, bd: str = "bd",
     timeout = deadline.remaining() if deadline else None
     try:
         proc = subprocess.run([bd, *args], cwd=str(cwd), capture_output=True,
-                              text=True, timeout=timeout)
+                              encoding="utf-8", timeout=timeout)
     except FileNotFoundError as exc:
         raise BdError(f"'{bd}' is not on PATH") from exc
     except subprocess.TimeoutExpired as exc:

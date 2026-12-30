@@ -60,7 +60,7 @@ class ContractTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             def cairn(*argv: str) -> subprocess.CompletedProcess:
                 return subprocess.run([sys.executable, "-m", "cairn", *argv], cwd=tmp, env=env,
-                                      capture_output=True, text=True, encoding="utf-8")
+                                      capture_output=True, encoding="utf-8")
             subprocess.run(["git", "init", "-q", tmp], check=True)
             subprocess.run(["git", "-C", tmp, "config", "user.email", "test@protocol.test"],
                            check=True)

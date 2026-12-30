@@ -55,7 +55,7 @@ def _deleted_paths(checkout: Path) -> Optional[Dict[str, datetime]]:
     try:
         out = subprocess.run(["git", "-C", str(checkout), "log", "--all", "--diff-filter=D",
                               "--name-only", "--format=@%ct"],
-                             capture_output=True, text=True, timeout=60, check=False)
+                             capture_output=True, encoding="utf-8", timeout=60, check=False)
     except (OSError, subprocess.SubprocessError):
         return None
     if out.returncode != 0:

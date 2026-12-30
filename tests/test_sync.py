@@ -71,7 +71,7 @@ class SyncCase(StoreCase):
 
 class SyncTest(SyncCase):
     def test_init_records_the_prefix_for_a_fresh_clone(self):
-        config = json.loads((self.a / ".cairn" / "config.json").read_text())
+        config = json.loads((self.a / ".cairn" / "config.json").read_text(encoding="utf-8"))
         self.assertEqual(config["prefix"], "t")
 
     def test_a_fresh_clone_is_told_to_sync_and_sync_builds_it(self):
@@ -95,7 +95,7 @@ class SyncTest(SyncCase):
 
     def test_the_prefix_comes_from_the_issues_when_config_has_none(self):
         self.started()
-        (self.b / ".cairn" / "config.json").write_text("{}\n")
+        (self.b / ".cairn" / "config.json").write_text("{}\n", encoding="utf-8")
         self.ok(self.b, "sync")
         self.assertTrue(self.w(self.b, "create", "--silent", "--title", "x").startswith("t-"))
 
@@ -198,7 +198,7 @@ class MergeTest(SyncCase):
     def git(self, clone: Path, *argv: str, check: bool = True) -> subprocess.CompletedProcess:
         env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t",
                "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@t"}
-        proc = subprocess.run(["git", "-C", str(clone), *argv], capture_output=True, text=True,
+        proc = subprocess.run(["git", "-C", str(clone), *argv], capture_output=True, encoding="utf-8",
                               env=env)
         if check:
             self.assertEqual(proc.returncode, 0, proc.stderr)
@@ -246,31 +246,26 @@ class MergeTest(SyncCase):
         self.assertEqual(code, 2, err)
 
 
-class LineCountTest(StoreCase):
-    """quick_state counts the tracked history without decoding it (workspace-7m8.24); the
-    count and the last line must be file_lines' own."""
+class EndLinesTest(StoreCase):
+    """The stamp check reads only the first and last line of the tracked history, as bytes
+    (workspace-7m8.24); they must be file_lines' own, whatever line ends the checkout has."""
 
     def test_agrees_with_file_lines(self):
         long_line = "x" * 70_000                    # longer than one tail read
-        at_chunk = "a" * ((1 << 20) - 1)            # its newline is the chunk's last byte
         cases = {
-            "missing": None, "empty": "", "one": "a\n", "unterminated": "a\nb",
-            "trailing blank lines": "a\nb\n\n\n", "blank inside": "a\n\nb\n",
+            "empty": "", "one": "a\n", "unterminated": "a\nb", "trailing blank lines": "a\nb\n\n\n",
             "leading newline": "\na\n", "long last line": f"a\n{long_line}\n",
-            "only a long line": long_line, "blank across a chunk": f"{at_chunk}\n\nb\n",
-            "line across a chunk": f"{at_chunk}b\nc\n", "unicode": "é\n€\n",
+            "only a long line": long_line, "unicode": "é\n€\n",
         }
         for name, text in cases.items():
-            with self.subTest(name):
-                path = self.workspace / f"{name}.jsonl"
-                if text is not None:
-                    path.write_text(text, encoding="utf-8")
-                lines = syncmod.file_lines(path)
-                got = syncmod.count_and_last_line(path)
-                if got is None:
-                    self.assertIn("\n\n", "\n" + (text or ""), "only blank lines force a full read")
-                else:
-                    self.assertEqual(got, (len(lines), lines[-1] if lines else ""))
+            for end in ("\n", "\r\n"):             # \r\n: git's core.autocrlf, usual on Windows
+                with self.subTest(name, end=end):
+                    path = self.workspace / "lines.jsonl"
+                    path.write_bytes(text.replace("\n", end).encode("utf-8"))
+                    lines = syncmod.file_lines(path) or [""]
+                    with open(path, "rb") as f:
+                        got = syncmod._first_line(f), syncmod._last_line(f, path.stat().st_size)
+                    self.assertEqual(got, (lines[0], lines[-1]))
 
 
 class QuickStateTest(SyncCase):
@@ -461,10 +456,10 @@ class ExportsInTheStoreDirectoryTest(SyncCase):
         self.move_to_store_dir(self.b)
         subprocess.run(["git", "init", "-q"], cwd=self.b, check=True)
         blob = subprocess.run(["git", "hash-object", "-w", ".cairn/allocator.json"], cwd=self.b,
-                              check=True, capture_output=True, text=True).stdout.strip()
+                              check=True, capture_output=True, encoding="utf-8").stdout.strip()
         index = "".join(f"100644 {blob} {stage}\t.cairn/allocator.json\n" for stage in (1, 2, 3))
         subprocess.run(["git", "update-index", "--index-info"], cwd=self.b, input=index,
-                       check=True, text=True)
+                       check=True, encoding="utf-8")
         self.assertEqual(syncmod.unmerged(self.b / ".cairn"), [".cairn/allocator.json"])
 
     def test_beads_is_read_while_the_store_directory_has_none(self):
@@ -634,6 +629,31 @@ class SwapTest(SyncCase):
         syncmod._swap_in(self.db, fresh, judged)
         with contextlib.closing(open_db(self.db)) as conn:
             self.assertIsNone(syncmod._hit(conn, self.b / ".cairn", path))
+
+
+class LeftoverTest(SyncCase):
+    def test_a_rebuild_abandoned_by_a_killed_sync_is_removed_and_a_running_one_is_not(self):
+        self.started()
+        self.w(self.a, "create", "--title", "more")
+        self.refresh(self.a)
+        self.push(self.a, self.b)
+        old, running = (self.b / ".cairn" / f"cairn.db.sync-{n}" for n in ("1-old", "2-running"))
+        for path in (old, running):
+            path.write_bytes(b"x")
+        os.utime(old, (1, 1))
+        self.ok(self.b, "sync")
+        self.assertEqual((old.exists(), running.exists()), (False, True))
+
+    def test_a_history_in_crlf_with_text_beyond_ascii_is_equal_and_remembered(self):
+        self.w(self.a, "create", "--title", "Größe → 5 €")
+        self.refresh(self.a)
+        events = self.a / ".beads" / "events.jsonl"
+        events.write_bytes(events.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+        self.assertTrue(self.ok(self.a, "sync", "--status").startswith("equal"))
+        self.ok(self.a, "list")                       # writes the stamp
+        store = self.a / ".cairn"
+        with contextlib.closing(open_db(db_path(store))) as conn:
+            self.assertEqual(syncmod._hit(conn, store, events), syncmod.EQUAL)
 
 
 class OpenTest(SyncCase):

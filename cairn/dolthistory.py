@@ -101,7 +101,7 @@ def dolt_copy(source: Path, dolt: str = "dolt") -> Iterator[Tuple[Path, Query]]:
 
         def query(sql: str) -> List[Dict[str, Any]]:
             proc = subprocess.run([dolt, "sql", "-r", "json", "-q", sql], cwd=copy, env=env,
-                                  capture_output=True, text=True, timeout=900)
+                                  capture_output=True, encoding="utf-8", timeout=900)
             if proc.returncode != 0:
                 raise DoltError(f"dolt sql failed: {(proc.stderr or proc.stdout).strip()[:300]}")
             out = proc.stdout.strip()
@@ -559,7 +559,7 @@ def _same_change(data: Dict[str, Any], old: Optional[str], new: Optional[str]) -
 
 def write_events(events: List[Dict[str, Any]], path: Path) -> None:
     from .queries import EVENT_KEYS
-    with path.open("w", encoding="utf-8") as out:
+    with path.open("w", encoding="utf-8", newline="\n") as out:
         for e in events:
             data = json.loads(json.dumps(e["data"], sort_keys=True))
             out.write(go_json({"_type": "event", **{k: (data if k == "data" else e.get(k))

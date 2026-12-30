@@ -43,8 +43,8 @@ def main() -> int:
         cols = ", ".join(TEXT)
         issue_rows = query(f"SELECT DISTINCT id, {cols} FROM dolt_history_issues")  # noqa: S608 — constant column names
 
-    events = [json.loads(line) for line in Path(args.history).read_text().splitlines() if line]
-    export = [json.loads(line) for line in Path(args.export).read_text().splitlines() if line]
+    events = [json.loads(line) for line in Path(args.history).read_text(encoding="utf-8").splitlines() if line]
+    export = [json.loads(line) for line in Path(args.export).read_text(encoding="utf-8").splitlines() if line]
 
     want_mem = {(r["k"][len(dolthistory.MEMORY_PREFIX):], r["v"]) for r in mem_rows}
     have_mem = {(r["key"], r["value"]) for r in export if r.get("_type") == "memory"}

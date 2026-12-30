@@ -295,6 +295,12 @@ def init_store(path: Path, prefix: str) -> sqlite3.Connection:
     return open_writable(path)
 
 
+def write_lf(path: Path, text: str) -> None:
+    r"""A file that may go into git: UTF-8 with \n on every platform. Path.write_text gives \r\n on
+    Windows, and two clones would then commit different bytes for one history."""
+    path.write_bytes(text.encode("utf-8"))
+
+
 def place(fresh: Path, path: Path) -> None:
     """Give the finished database `fresh` the name `path`, atomically; FileExistsError when that is
     taken. On Windows by rename, which refuses there, and because a second name could not be removed
@@ -370,7 +376,11 @@ def migrate(path: Path, *, migrations: Optional[Mapping[int, Sequence[str]]] = N
     steps = MIGRATIONS if migrations is None else migrations
     if not path.is_file():
         raise StoreError(f"no store database at {path}")
-    conn = sqlite3.connect(str(path), isolation_level=None, timeout=BUSY_TIMEOUT_MS / 1000)
+    try:                                               # mode=rw: never make an empty database
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, isolation_level=None,
+                               timeout=BUSY_TIMEOUT_MS / 1000)
+    except sqlite3.OperationalError as exc:
+        raise _open_error(path, exc) from exc
     conn.row_factory = sqlite3.Row
     try:
         conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")

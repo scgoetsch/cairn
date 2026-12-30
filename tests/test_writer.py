@@ -479,7 +479,7 @@ class ClaimTest(WritableCase):
         procs = [subprocess.Popen(
             [sys.executable, "-m", "cairn", "-C", str(self.workspace), "update", issue_id,
              "--claim", "--actor", f"s{i}"], env=env, stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE, text=True) for i in range(8)]
+            stderr=subprocess.PIPE, encoding="utf-8") for i in range(8)]
         results = [(p.wait(timeout=60), p.stderr.read()) for p in procs]
         for p in procs:
             p.stdout.close()
@@ -499,7 +499,7 @@ class ClaimTest(WritableCase):
         procs = [subprocess.Popen(
             [sys.executable, "-m", "cairn", "-C", str(self.workspace), "create", "--silent",
              "--title", f"c{i}", "--actor", "a", *(["--parent", parent] if i % 2 else [])],
-            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
             for i in range(10)]
         outs = []
         for p in procs:
@@ -901,7 +901,7 @@ class ReviewFindingsTest(WritableCase):
         export.write_text(json.dumps({"_type": "issue", "id": "t-new", "title": "n",
                                       "status": "open", "priority": 2, "issue_type": "task",
                                       "created_at": "2026-01-01T00:00:00Z",
-                                      "updated_at": "2026-01-01T00:00:00Z"}) + "\n")
+                                      "updated_at": "2026-01-01T00:00:00Z"}) + "\n", encoding="utf-8")
         code, _, err = self.cli("import", str(export))
         self.assertEqual(code, 2)
         self.assertIn("writable cairn store", err)

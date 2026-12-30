@@ -73,38 +73,6 @@ def file_lines(path: Path) -> List[str]:
     return [line for line in path.read_text(encoding="utf-8").split("\n") if line]
 
 
-def count_and_last_line(path: Path) -> Optional[Tuple[int, str]]:
-    """(lines, last line) of `path` as file_lines counts them, read in chunks plus the tail,
-    without decoding the file: every verb asks, and a 30k-issue history is 26 MB, which took
-    file_lines 44 ms (workspace-7m8.24). None when the file has a blank line: file_lines
-    skips those, so the caller reads it whole."""
-    if not path.is_file():
-        return 0, ""
-    count, prev, size = 0, b"\n", 0
-    with open(path, "rb") as f:
-        while True:
-            chunk = f.read(1 << 20)
-            if not chunk:
-                break
-            if b"\n\n" in prev[-1:] + chunk:
-                return None
-            count += chunk.count(b"\n")
-            prev, size = chunk, size + len(chunk)
-        if size == 0:
-            return 0, ""
-        if not prev.endswith(b"\n"):
-            count += 1                        # a last line without its newline
-        tail = b""
-        while True:
-            start = max(0, size - len(tail) - (1 << 16))
-            f.seek(start)
-            tail = f.read(size - start)
-            body = tail.rstrip(b"\n")
-            cut = body.rfind(b"\n")
-            if cut >= 0 or start == 0:
-                return count, body[cut + 1:].decode("utf-8")
-
-
 def relation(store: List[str], tracked: List[str]) -> str:
     if store == tracked:
         return EQUAL
@@ -137,7 +105,7 @@ def merging(store_dir: Path) -> bool:
     """A merge is in progress in the checkout beside the store."""
     try:
         out = subprocess.run(["git", "-C", str(store_dir.parent), "rev-parse", "-q", "--verify",
-                              "MERGE_HEAD"], capture_output=True, text=True, timeout=10)
+                              "MERGE_HEAD"], capture_output=True, encoding="utf-8", timeout=10)
     except (OSError, subprocess.SubprocessError):
         return False
     return out.returncode == 0
@@ -146,7 +114,7 @@ def merging(store_dir: Path) -> bool:
 def _git_out(store_dir: Path, *args: str) -> Optional[str]:
     try:
         out = subprocess.run(["git", "-C", str(store_dir.parent), *args], capture_output=True,
-                             text=True, timeout=30)
+                             encoding="utf-8", timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
     return out.stdout if out.returncode == 0 else None
@@ -179,7 +147,7 @@ def committed_lines(store_dir: Path, ref: str) -> Optional[List[str]]:
         try:
             out = subprocess.run(["git", "-C", str(store_dir.parent), "show",
                                   f"{ref}:./{where}/{EVENTS}"],
-                                 capture_output=True, text=True, timeout=30)
+                                 capture_output=True, encoding="utf-8", timeout=30)
         except (OSError, subprocess.SubprocessError):
             return None
         if out.returncode == 0:
@@ -220,7 +188,7 @@ def _first_line(f) -> str:
     """The first non-empty line of an open binary file, as file_lines yields it ("" when none)."""
     f.seek(0)
     for raw in f:
-        line = raw.rstrip(b"\n")
+        line = raw.rstrip(b"\r\n")                    # a checkout with core.autocrlf has \r\n
         if line:
             return line.decode("utf-8")
     return ""
@@ -233,7 +201,7 @@ def _last_line(f, size: int) -> str:
         start = max(0, size - len(tail) - (1 << 16))
         f.seek(start)
         tail = f.read(size - start)
-        body = tail.rstrip(b"\n")
+        body = tail.rstrip(b"\r\n")
         cut = body.rfind(b"\n")
         if cut >= 0 or start == 0:
             return body[cut + 1:].decode("utf-8")
@@ -407,7 +375,7 @@ def unmerged(store_dir: Path) -> List[str]:
     try:
         out = subprocess.run(["git", "-C", str(checkout), "ls-files", "-u", "--", store_dir.name,
                               EXPORTS_DIRNAME],
-                             capture_output=True, text=True, timeout=10)
+                             capture_output=True, encoding="utf-8", timeout=10)
     except (OSError, subprocess.SubprocessError):
         return []
     return sorted({line.split("\t", 1)[-1] for line in out.stdout.splitlines() if "\t" in line})
@@ -471,6 +439,8 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
     if path.is_file():
         conn = open_db(path)
         try:
+            if get_meta(conn, "writable") != "1":     # before the rebuild, not after it
+                raise StoreError(f"{path} is a read-only shadow of bd: `cairn shadow sync` rebuilds it")
             judged: Optional[Judged] = _judged(conn, path)
             state, detail = full_state(conn, store_dir)
         finally:
@@ -494,6 +464,7 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
             for name in (ISSUES, MEMORIES):
                 for line in file_lines(beads / name):
                     out.write(line + "\n")
+        _remove_abandoned(store_dir)
         fresh = store_dir / f"{DB_FILENAME}.sync-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         seed = beads / ALLOCATOR
         report = build_writable(fresh, source, prefix, seed_path=seed if seed.is_file() else None,
@@ -507,6 +478,14 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
                 with contextlib.suppress(OSError):     # must not hide the swap's own outcome
                     leftover.unlink()
     return SyncResult(state, detail, rebuilt=True, backup=backup, warnings=tuple(report.warnings))
+
+
+def _remove_abandoned(store_dir: Path) -> None:
+    """Rebuilds that a killed sync left behind. An hour is far beyond any running one."""
+    for left in store_dir.glob(f"{DB_FILENAME}.sync-*"):
+        with contextlib.suppress(OSError):
+            if time.time() - left.stat().st_mtime > 3600:
+                left.unlink()
 
 
 def _swap_in(path: Path, fresh: Path, judged: Optional[Judged]) -> Optional[Path]:
@@ -553,7 +532,7 @@ def _backup(path: Path) -> Path:
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     backup = path.with_name(f"{path.name}.before-sync-{stamp}")
     try:
-        backup.open("x").close()                       # claims the name
+        backup.open("xb").close()                      # claims the name
     except FileExistsError:
         backup = backup.with_name(f"{backup.name}-{uuid.uuid4().hex[:8]}")
     try:

@@ -121,7 +121,7 @@ class MergeRefused(StoreError):
 
 def _git(checkout: Path, *args: str) -> Tuple[int, str]:
     try:
-        out = subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, text=True,
+        out = subprocess.run(["git", "-C", str(checkout), *args], capture_output=True, encoding="utf-8",
                              timeout=60, check=False)
     except (OSError, subprocess.SubprocessError) as exc:
         raise StoreError(f"git could not run: {exc}") from None
@@ -638,7 +638,7 @@ def _rebase_state(checkout: Path) -> Tuple[Path, str, str]:
     gitdir = git_dir(checkout)
     folder = gitdir / "rebase-merge" if gitdir else None
     try:
-        tip, onto = ((folder / n).read_text().strip() for n in ("orig-head", "onto")) if folder else ("", "")
+        tip, onto = ((folder / n).read_text(encoding="utf-8").strip() for n in ("orig-head", "onto")) if folder else ("", "")
     except OSError:
         tip = onto = ""
     if not folder or not tip or not onto or not (folder / "git-rebase-todo").is_file():

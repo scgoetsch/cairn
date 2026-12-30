@@ -39,7 +39,7 @@ class MergeCase(StoreCase):
 
     # -- helpers --
     def git(self, cwd: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
-        p = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, text=True,
+        p = subprocess.run(["git", "-C", str(cwd), *args], capture_output=True, encoding="utf-8",
                            env={**os.environ, **GIT_ENV}, check=False)
         if check:
             self.assertEqual(p.returncode, 0, f"git {args}: {p.stderr}")
@@ -56,8 +56,8 @@ class MergeCase(StoreCase):
     def refresh(self, clone: Path) -> None:
         rows = self.ok(clone, "export", "--all").splitlines()
         d = clone / ".cairn"
-        (d / "issues.jsonl").write_text("".join(r + "\n" for r in rows if '"_type":"memory"' not in r))
-        (d / "memories.jsonl").write_text("".join(r + "\n" for r in rows if '"_type":"memory"' in r))
+        (d / "issues.jsonl").write_text("".join(r + "\n" for r in rows if '"_type":"memory"' not in r), encoding="utf-8")
+        (d / "memories.jsonl").write_text("".join(r + "\n" for r in rows if '"_type":"memory"' in r), encoding="utf-8")
         self.ok(clone, "export", "--allocator", "-o", str(d / "allocator.json"))
         self.ok(clone, "export", "--events", "-o", str(d / "events.jsonl"))
 
@@ -434,7 +434,7 @@ class ReviewedCasesTest(Helpers):
         self.one_each()
         self.pull(self.b)
         lock = self.b / ".git" / "index.lock"
-        lock.write_text("")
+        lock.write_text("", encoding="utf-8")
         code, out, err = self.merge(self.b)
         self.assertEqual((code, out), (2, ""))
         self.assertIn("git add", err)
@@ -641,7 +641,7 @@ class ReviewedCasesTest(Helpers):
             self.commit(c, "b1")
             self.w(c, "create", "--silent", "--title", "kept", actor="bob")
         self.both_wrote(lambda c: self.w(c, "create", "--silent", "--title", "from a"), on_b)
-        self.git(self.b, "-c", "sequence.editor=sed -i 1s/^pick/drop/", "rebase", "-i", "origin/main", check=False)
+        self.git(self.b, "-c", "sequence.editor=sed -i.bak 1s/^pick/drop/", "rebase", "-i", "origin/main", check=False)
         self.assertEqual(self.under_way(self.b), "rebase")
         code, _, err = self.merge(self.b)
         self.assertEqual(code, 2)
@@ -650,7 +650,7 @@ class ReviewedCasesTest(Helpers):
     def test_a_worktree_that_shares_the_store(self):
         wt = self.workspace / "wt"
         self.git(self.b, "worktree", "add", "-q", "-b", "side", str(wt))
-        (wt / ".cairn" / "redirect").write_text(str(self.b / ".cairn"))
+        (wt / ".cairn" / "redirect").write_text(str(self.b / ".cairn"), encoding="utf-8")
         code, _, err = self.merge(wt)
         self.assertEqual(code, 2)
         self.assertIn("shares the store", err)
@@ -686,7 +686,7 @@ class ReviewedCasesTest(Helpers):
         self.assertEqual(self.cli("merge", "--staged", cwd=self.b)[0], 1)
         self.assertEqual(self.merge(self.b)[0], 0)
         self.assertEqual(self.cli("merge", "--staged", cwd=self.b)[0], 0)
-        with open(self.b / ".cairn" / "memories.jsonl", "a") as f:
+        with open(self.b / ".cairn" / "memories.jsonl", "a", encoding="utf-8") as f:
             f.write("{}\n")
         self.git(self.b, "add", ".cairn/memories.jsonl")
         self.assertEqual(self.cli("merge", "--staged", cwd=self.b)[0], 1)
@@ -694,7 +694,7 @@ class ReviewedCasesTest(Helpers):
     def test_a_code_conflict_in_the_same_pull(self):
         def code(text):
             def write(c):
-                (c / "code.txt").write_text(text)
+                (c / "code.txt").write_text(text, encoding="utf-8")
                 self.git(c, "add", "code.txt")
                 self.w(c, "create", "--silent", "--title", f"with {text}")
             return write
@@ -703,7 +703,7 @@ class ReviewedCasesTest(Helpers):
         self.assertEqual(self.merge(self.b)[0], 0)
         self.assertIn("code.txt", self.git(self.b, "ls-files", "-u").stdout)
         self.assertEqual(self.cli("sync", cwd=self.b)[0], 2)
-        (self.b / "code.txt").write_text("both")
+        (self.b / "code.txt").write_text("both", encoding="utf-8")
         self.git(self.b, "add", "code.txt")
         self.finish_and_converge()
 
@@ -727,7 +727,7 @@ class NarrowedCasesTest(Helpers):
     def test_a_cherry_pick_is_refused_and_can_go_on_without_the_store_files(self):
         self.git(self.b, "checkout", "-q", "-b", "feat")
         self.w(self.b, "create", "--silent", "--title", "f1", actor="bob")
-        (self.b / "code.txt").write_text("f1")
+        (self.b / "code.txt").write_text("f1", encoding="utf-8")
         self.git(self.b, "add", "code.txt")
         self.commit(self.b, "f1")
         self.w(self.a, "create", "--silent", "--title", "from a")
@@ -739,7 +739,7 @@ class NarrowedCasesTest(Helpers):
         way = err[err.index("git checkout HEAD"):err.index(", then")].split()[1:]     # as the message says
         self.git(self.a, *way)
         self.git(self.a, "-c", "core.editor=true", "cherry-pick", "--continue")
-        self.assertEqual((self.a / "code.txt").read_text(), "f1")
+        self.assertEqual((self.a / "code.txt").read_text(encoding="utf-8"), "f1")
         self.assertEqual(self.ok(self.a, "sync", "--status").split(":")[0], "equal")
         self.git(self.a, "merge", "-q", "feat", check=False)              # the branch itself, later
         self.assertEqual(self.merge(self.a)[0], 0)
@@ -879,7 +879,7 @@ class NarrowedCasesTest(Helpers):
             self.commit(c, "b1")
             self.w(c, "create", "--silent", "--title", "kept", actor="bob")
         self.both_wrote(lambda c: self.w(c, "create", "--silent", "--title", "from a"), on_b)
-        self.git(self.b, "-c", "sequence.editor=sed -i 1s/^pick/#pick/", "rebase", "-i", "origin/main", check=False)
+        self.git(self.b, "-c", "sequence.editor=sed -i.bak 1s/^pick/#pick/", "rebase", "-i", "origin/main", check=False)
         self.assertIn("leaves out commit", self.refused(self.b))
 
     def test_a_merge_after_a_rebase_is_not_taken_for_one(self):
@@ -939,7 +939,7 @@ class NarrowedCasesTest(Helpers):
     def test_staged_in_a_worktree_says_nothing_about_the_other_checkouts_index(self):
         wt = self.workspace / "wt"
         self.git(self.b, "worktree", "add", "-q", "-b", "side", str(wt))
-        (wt / ".cairn" / "redirect").write_text(str(self.b / ".cairn"))
+        (wt / ".cairn" / "redirect").write_text(str(self.b / ".cairn"), encoding="utf-8")
         self.one_each()
         self.pull(self.b)
         self.assertEqual(self.merge(self.b)[0], 0)
@@ -961,13 +961,13 @@ class GitHooksTest(Helpers):
                                           'case $(cairn sync --status) in equal*) exit 0;; esac\nexit 1\n'),
                            ("post-checkout", "cairn sync >&2 || :\n"), ("post-merge", "cairn sync >&2 || :\n"),
                            ("post-rewrite", 'if [ "$1" = rebase ]; then cairn sync >&2 || :; fi\n')):
-            (hooks / name).write_text("#!/bin/sh\n" + run + body)
+            (hooks / name).write_text("#!/bin/sh\n" + run + body, encoding="utf-8")
             (hooks / name).chmod(0o755)
         for c in (self.a, self.b):
             self.git(c, "config", "core.hooksPath", str(hooks))
 
     def code(self, clone: Path, text: str) -> None:
-        (clone / "code.txt").write_text(text)
+        (clone / "code.txt").write_text(text, encoding="utf-8")
         self.git(clone, "add", "code.txt")
 
     def a_writes_b_only_codes(self, conflict: bool = True) -> None:
@@ -1050,7 +1050,7 @@ class GitHooksTest(Helpers):
                     self.assertEqual(self.merge(self.b)[0], 0)
         self.assertEqual((self.under_way(self.b), self.state(self.b)), ("", "equal"))   # post-rewrite synced
         self.assertTrue({"from a", "from b", "b third"} <= self.titles(self.b))
-        self.assertEqual((self.b / "code.txt").read_text(), "both")
+        self.assertEqual((self.b / "code.txt").read_text(encoding="utf-8"), "both")
 
     def test_a_merge_that_would_drop_the_other_sides_writes_is_not_accounted_for(self):
         self.a_writes_b_only_codes()

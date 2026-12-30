@@ -66,7 +66,7 @@ class ReaderTest(unittest.TestCase):
 
     def dolt(self, *argv: str) -> str:
         proc = subprocess.run([DOLT, *argv], cwd=self.repo, env=self.env, capture_output=True,
-                              text=True)
+                              encoding="utf-8")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         return proc.stdout
 
@@ -365,13 +365,13 @@ class FileTest(StoreCase):
         export.write_text(json.dumps({"_type": "issue", "id": "t-aaa", "title": "x",
                                       "status": "open", "priority": 2, "issue_type": "task",
                                       "created_at": "2026-05-01T10:00:00Z",
-                                      "updated_at": "2026-05-01T10:00:00Z"}) + "\n")
+                                      "updated_at": "2026-05-01T10:00:00Z"}) + "\n", encoding="utf-8")
         store = self.workspace / "s"
         store.mkdir()
         code, _, err = self.cli("init", "-p", "t", "--from", str(export), "--events", str(path),
                                 cwd=store)
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.cli("export", "--events", cwd=store)[1], path.read_text())
+        self.assertEqual(self.cli("export", "--events", cwd=store)[1], path.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

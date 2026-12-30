@@ -40,7 +40,7 @@ class CutoverTest(StoreCase):
 
     def seed(self, used, counters) -> Path:
         path = self.workspace / "seed.json"
-        path.write_text(json.dumps({"used_ids": used, "child_counters": counters}))
+        path.write_text(json.dumps({"used_ids": used, "child_counters": counters}), encoding="utf-8")
         return path
 
     def init(self, *extra: str):
@@ -109,7 +109,7 @@ class CutoverTest(StoreCase):
                            ("not json", self.workspace / "export.jsonl")):
             with self.subTest(name):
                 if name == "not json":
-                    seed.write_text("{")
+                    seed.write_text("{", encoding="utf-8")
                 code, _, err = self.init("--seed", str(seed))
                 self.assertEqual(code, 2, f"{name}: {err}")
                 self.assertFalse(db_path(self.store_dir).exists(), name)
@@ -194,17 +194,17 @@ class FreshCheckoutTest(StoreCase):
         issues, mems, alloc = (self.workspace / n for n in ("issues.jsonl", "memories.jsonl",
                                                             "allocator.json"))
         _, out, _ = self.cli("export", "--all", cwd=live)
-        issues.write_text("".join(l + "\n" for l in out.splitlines() if '"_type":"issue"' in l))
-        mems.write_text("".join(l + "\n" for l in out.splitlines() if '"_type":"memory"' in l))
+        issues.write_text("".join(l + "\n" for l in out.splitlines() if '"_type":"issue"' in l), encoding="utf-8")
+        mems.write_text("".join(l + "\n" for l in out.splitlines() if '"_type":"memory"' in l), encoding="utf-8")
         self.assertEqual(self.cli("export", "--allocator", "-o", str(alloc), cwd=live)[0], 0)
-        seed = json.loads(alloc.read_text())
+        seed = json.loads(alloc.read_text(encoding="utf-8"))
         self.assertIn(gone, seed["used_ids"])
         self.assertEqual(seed["child_counters"][root], 3)
 
         fresh = self.workspace / "fresh"
         fresh.mkdir()
         both = self.workspace / "both.jsonl"
-        both.write_text(issues.read_text() + mems.read_text())
+        both.write_text(issues.read_text(encoding="utf-8") + mems.read_text(encoding="utf-8"), encoding="utf-8")
         code, _, err = self.cli("init", "-p", "t", "--from", str(both), "--seed", str(alloc),
                                 cwd=fresh)
         self.assertEqual(code, 0, err)
@@ -273,13 +273,13 @@ class EventsExportTest(StoreCase):
         issues, mems, alloc, events = (self.workspace / n for n in (
             "issues.jsonl", "memories.jsonl", "allocator.json", "events.jsonl"))
         _, all_rows, _ = self.cli("export", "--all", cwd=live)
-        (self.workspace / "both.jsonl").write_text(all_rows)
+        (self.workspace / "both.jsonl").write_text(all_rows, encoding="utf-8")
         self.assertEqual(self.cli("export", "--allocator", "-o", str(alloc), cwd=live)[0], 0)
         code, msg, err = self.cli("export", "--events", "-o", str(events), cwd=live)
         self.assertEqual(code, 0, err)
         self.assertEqual(msg, "", "the notice goes to stderr, as bd's does")
         self.assertIn(f"Exported {len(rows)} events", err)
-        self.assertEqual(events.read_text(), out)
+        self.assertEqual(events.read_text(encoding="utf-8"), out)
         fresh = self.workspace / "fresh"
         fresh.mkdir()
         code, report, err = self.cli("init", "-p", "t", "--from", str(self.workspace / "both.jsonl"),
@@ -320,7 +320,7 @@ class EventsExportTest(StoreCase):
 
         # A rebuilt clone carries the versions.
         alloc, events = (self.workspace / n for n in ("allocator.json", "events.jsonl"))
-        (self.workspace / "both.jsonl").write_text(self.cli("export", "--all", cwd=live)[1])
+        (self.workspace / "both.jsonl").write_text(self.cli("export", "--all", cwd=live)[1], encoding="utf-8")
         self.assertEqual(self.cli("export", "--allocator", "-o", str(alloc), cwd=live)[0], 0)
         self.assertEqual(self.cli("export", "--events", "-o", str(events), cwd=live)[0], 0)
         fresh = self.workspace / "fresh"
@@ -336,7 +336,7 @@ class EventsExportTest(StoreCase):
         self.assertIn(',"old_value":null', first)
         mixed = out.replace(first, first.replace(',"old_value":null', ""), 1)
         self.assertNotEqual(mixed, out)
-        (self.workspace / "mixed.jsonl").write_text(mixed)
+        (self.workspace / "mixed.jsonl").write_text(mixed, encoding="utf-8")
         older = self.workspace / "older"
         older.mkdir()
         code, _, err = self.cli("init", "-p", "t", "--from", str(self.workspace / "both.jsonl"),
@@ -363,9 +363,9 @@ class EventsExportTest(StoreCase):
                                                     "appended": '\nsecond "q" <a&b>'})
 
         alloc, events = (self.workspace / n for n in ("allocator.json", "events.jsonl"))
-        (self.workspace / "both.jsonl").write_text(self.cli("export", "--all", cwd=live)[1])
+        (self.workspace / "both.jsonl").write_text(self.cli("export", "--all", cwd=live)[1], encoding="utf-8")
         self.assertEqual(self.cli("export", "--allocator", "-o", str(alloc), cwd=live)[0], 0)
-        events.write_text(out)
+        events.write_text(out, encoding="utf-8")
         fresh = self.workspace / "fresh"
         fresh.mkdir()
         code, _, err = self.cli("init", "-p", "t", "--from", str(self.workspace / "both.jsonl"),
@@ -380,7 +380,7 @@ class EventsExportTest(StoreCase):
         mixed = out.replace(tail, go_json(row), 1)
         self.assertNotEqual(mixed, out)
         self.assertEqual(mixed.count('"appended"'), 1, "one row of each shape")
-        (self.workspace / "mixed.jsonl").write_text(mixed)
+        (self.workspace / "mixed.jsonl").write_text(mixed, encoding="utf-8")
         older = self.workspace / "older"
         older.mkdir()
         code, _, err = self.cli("init", "-p", "t", "--from", str(self.workspace / "both.jsonl"),
@@ -482,8 +482,8 @@ class WorktreeRedirectTest(StoreCase):
         self.assertEqual(self.cli("init", "-p", "t")[0], 0)
         tree = self.workspace / "wt"
         (tree / ".cairn").mkdir(parents=True)
-        (tree / ".cairn" / "config.json").write_text("{}")
-        (tree / ".cairn" / "redirect").write_text(str(self.store_dir.resolve()) + "\n")
+        (tree / ".cairn" / "config.json").write_text("{}", encoding="utf-8")
+        (tree / ".cairn" / "redirect").write_text(str(self.store_dir.resolve()) + "\n", encoding="utf-8")
         _, out, _ = self.cli("create", "--silent", "--title", "from the worktree",
                              "--actor", "al", cwd=tree)
         _, listing, _ = self.cli("list", "--json")
@@ -495,7 +495,7 @@ class WorktreeRedirectTest(StoreCase):
         (tree / ".cairn").mkdir(parents=True)
         for text, needle in (("relative/path", "absolute"),
                              (str(self.workspace / "nowhere"), "not a directory")):
-            (tree / ".cairn" / "redirect").write_text(text)
+            (tree / ".cairn" / "redirect").write_text(text, encoding="utf-8")
             code, _, err = self.cli("list", cwd=tree)
             self.assertEqual(code, 2)
             self.assertIn(needle, err)
@@ -631,7 +631,7 @@ args = sys.argv[1:]
 if args[:1] == ["config"]:
     sys.exit(0)
 assert os.path.isdir(".dolt"), "not run inside a dolt repo"
-open(os.environ["FAKE_DOLT_LOG"], "a").write(os.getcwd() + "\n")
+open(os.environ["FAKE_DOLT_LOG"], "a", encoding="utf-8").write(os.getcwd() + "\n")
 q = args[-1]
 data = json.loads(os.environ["FAKE_DOLT_DATA"])
 if q == "SHOW TABLES":
@@ -649,6 +649,7 @@ print(json.dumps({"rows": rows}))
 '''
 
 
+@unittest.skipIf(os.name == "nt", "the fake dolt is a script with a #! line")
 class DoltSeedTest(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
@@ -657,7 +658,7 @@ class DoltSeedTest(unittest.TestCase):
         self.beads = base / ".beads"
         (self.beads / "embeddeddolt" / "workspace" / ".dolt").mkdir(parents=True)
         self.dolt = base / "dolt"
-        self.dolt.write_text(FAKE_DOLT.replace("/usr/bin/env python3", sys.executable))
+        self.dolt.write_text(FAKE_DOLT.replace("/usr/bin/env python3", sys.executable), encoding="utf-8")
         self.dolt.chmod(self.dolt.stat().st_mode | stat.S_IEXEC)
         self.log = base / "log"
         os.environ["FAKE_DOLT_LOG"] = str(self.log)
@@ -674,7 +675,7 @@ class DoltSeedTest(unittest.TestCase):
         self.assertEqual(seed["used_ids"], ["t-a", "t-a.1", "t-a.2", "t-z"])
         self.assertEqual(seed["deleted_ids"], ["t-a.2", "t-z"])
         self.assertEqual(seed["child_counters"], {"t-a": 2})
-        ran_in = set(self.log.read_text().split())
+        ran_in = set(self.log.read_text(encoding="utf-8").split())
         self.assertNotIn(str(self.beads / "embeddeddolt" / "workspace"), ran_in)
 
     def test_a_counter_above_every_historical_child_is_kept(self):

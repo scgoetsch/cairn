@@ -278,7 +278,7 @@ class LauncherTest(StoreCase):
         os.symlink(launcher, link)
         proc = subprocess.run([sys.executable, str(link), "--json", "list",
                                "--status=in_progress"], cwd=self.workspace,
-                              capture_output=True, text=True)
+                              capture_output=True, encoding="utf-8")
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertEqual([i["id"] for i in json.loads(proc.stdout)], ["t-epic.1"])
 
@@ -294,7 +294,7 @@ class LauncherTest(StoreCase):
         try:
             proc = subprocess.run([sys.executable, str(launcher), "--json", "list", "--all"],
                                   cwd=self.workspace, stdout=write_end, stderr=subprocess.PIPE,
-                                  text=True)
+                                  encoding="utf-8")
         finally:
             os.close(write_end)
         self.assertEqual((proc.returncode, proc.stderr), (141, ""))

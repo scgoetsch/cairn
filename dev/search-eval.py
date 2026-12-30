@@ -45,12 +45,12 @@ def main(checkout: Path) -> None:
     store = checkout / ".cairn"
     if not (store / "issues.jsonl").exists():
         store = checkout / ".beads"
-    issues = [json.loads(line) for line in (store / "issues.jsonl").read_text().splitlines()]
-    mems = [json.loads(line) for line in (store / "memories.jsonl").read_text().splitlines()]
+    issues = [json.loads(line) for line in (store / "issues.jsonl").read_text(encoding="utf-8").splitlines()]
+    mems = [json.loads(line) for line in (store / "memories.jsonl").read_text(encoding="utf-8").splitlines()]
     byid = {i["id"]: i for i in issues}
     with tempfile.TemporaryDirectory() as tmp:
         export = Path(tmp) / "export.jsonl"
-        export.write_text("".join(json.dumps(r) + "\n" for r in issues + mems))
+        export.write_text("".join(json.dumps(r) + "\n" for r in issues + mems), encoding="utf-8")
         build_store(db_path(Path(tmp) / ".cairn"), export)
         conn = open_db(db_path(Path(tmp) / ".cairn"))
 

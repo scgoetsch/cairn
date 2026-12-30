@@ -48,7 +48,7 @@ class ThrowawayBdStore(unittest.TestCase):
 
     @classmethod
     def sh(cls, *argv: str) -> str:
-        proc = subprocess.run(argv, cwd=cls.workspace, capture_output=True, text=True)
+        proc = subprocess.run(argv, cwd=cls.workspace, capture_output=True, encoding="utf-8")
         if proc.returncode != 0:
             raise AssertionError(f"{' '.join(argv)} failed: {proc.stderr or proc.stdout}")
         return proc.stdout.strip()
@@ -61,7 +61,7 @@ class ThrowawayBdStore(unittest.TestCase):
     def bd_status(cls, *argv: str) -> Tuple[int, str]:
         """For commands that are expected to fail: exit status and stderr."""
         proc = subprocess.run(["bd", *argv, "--sandbox"], cwd=cls.workspace,
-                              capture_output=True, text=True)
+                              capture_output=True, encoding="utf-8")
         return proc.returncode, proc.stderr
 
     @classmethod
@@ -171,7 +171,7 @@ class RealBdTest(ThrowawayBdStore):
         first, second = self.exported_ids()[:2]
         for ask in ([second, "t-nope", first], ["t-nope", "t-nope2"]):
             proc = subprocess.run(["bd", "show", *ask, "--json", "--sandbox"],
-                                  cwd=self.workspace, capture_output=True, text=True)
+                                  cwd=self.workspace, capture_output=True, encoding="utf-8")
             bd_ids = [i["id"] for i in json.loads(proc.stdout)] if proc.returncode == 0 else []
             out = io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):

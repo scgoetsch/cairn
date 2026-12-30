@@ -12,6 +12,7 @@ import os
 import stat
 import sys
 import tempfile
+import unittest
 from pathlib import Path
 from unittest import mock
 
@@ -24,11 +25,11 @@ STUB = r'''#!{python}
 import json, os, shutil, sys, time
 here = os.path.dirname(os.path.abspath(__file__))
 answers = os.path.join(here, "answers")
-with open(os.path.join(here, "cwd.txt"), "w") as handle:
+with open(os.path.join(here, "cwd.txt"), "w", encoding="utf-8") as handle:
     handle.write(os.getcwd())
 argv = sys.argv[1:]
 if os.path.exists(os.path.join(answers, "sleep")):
-    time.sleep(float(open(os.path.join(answers, "sleep")).read()))
+    time.sleep(float(open(os.path.join(answers, "sleep"), encoding="utf-8").read()))
 if argv[:3] == ["export", "--all", "-o"] and len(argv) == 4:
     shutil.copy(os.path.join(answers, "export.jsonl"), argv[3])
     sys.exit(0)
@@ -51,13 +52,13 @@ args = argv[:-1]
 once = os.path.join(answers, (name or "missing") + ".once.json")
 path = os.path.join(answers, (name or "missing") + ".json")
 if os.path.exists(once):            # answered once, then gone: a write racing the run
-    sys.stdout.write(open(once).read())
+    sys.stdout.write(open(once, encoding="utf-8").read())
     os.remove(once)
     sys.exit(0)
 if not os.path.exists(path):
     sys.stderr.write("stub bd: no answer for " + " ".join(args) + "\n")
     sys.exit(3)
-sys.stdout.write(open(path).read())
+sys.stdout.write(open(path, encoding="utf-8").read())
 '''
 
 ROWS = [
@@ -118,6 +119,7 @@ def answers():
     return out
 
 
+@unittest.skipIf(os.name == "nt", "the stub bd is a script with a #! line")
 class ShadowCase(StoreCase):
     def setUp(self):
         super().setUp()
@@ -149,7 +151,7 @@ class ShadowCase(StoreCase):
 
     def log(self):
         return [json.loads(line) for line in
-                (self.store_dir / shadow.LOG_NAME).read_text().splitlines()]
+                (self.store_dir / shadow.LOG_NAME).read_text(encoding="utf-8").splitlines()]
 
 
 class AgreementTest(ShadowCase):
@@ -171,7 +173,7 @@ class AgreementTest(ShadowCase):
         self.assertFalse(self.store_dir.exists())
         self.shadow_cli("run", "--quiet")
         self.assertTrue((self.store_dir / "cairn.db").is_file())
-        self.assertEqual((self.store_dir / ".gitignore").read_text(), GITIGNORE)
+        self.assertEqual((self.store_dir / ".gitignore").read_text(encoding="utf-8"), GITIGNORE)
         self.assertTrue(GITIGNORE.startswith("*\n!.gitignore\n!config.json\n"))
         leftovers = [p.name for p in self.store_dir.iterdir() if ".tmp-" in p.name]
         self.assertEqual(leftovers, [])
@@ -184,7 +186,7 @@ class AgreementTest(ShadowCase):
             self.assertEqual(json.loads(self.cli("stats", "--json")[1])["issues"], 5)
         self.assertTrue((elsewhere / "cairn.db").is_file())
         self.assertFalse(self.store_dir.exists())
-        self.assertEqual(Path((self.stub_dir / "cwd.txt").read_text()).resolve(),
+        self.assertEqual(Path((self.stub_dir / "cwd.txt").read_text(encoding="utf-8")).resolve(),
                          self.workspace.resolve())
 
     def test_issue_prefixes_in_the_store_config_survive_every_sync(self):
@@ -498,7 +500,7 @@ class FailureTest(ShadowCase):
         import subprocess
         for argv in (["ready", "--json"], ["list", "--all", "--json"],
                      ["list", "--all", "--limit", "0"], ["memories"]):
-            proc = subprocess.run([str(self.bd), *argv], capture_output=True, text=True)
+            proc = subprocess.run([str(self.bd), *argv], capture_output=True, encoding="utf-8")
             self.assertEqual(proc.returncode, 4, argv)
 
     def test_malformed_export_keeps_the_previous_store(self):

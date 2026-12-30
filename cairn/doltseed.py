@@ -86,7 +86,7 @@ def find_dolt_repo(path: Path) -> Path:
 
 def _query(dolt: str, repo: Path, sql: str, env: Dict[str, str]) -> List[Dict[str, Any]]:
     proc = subprocess.run([dolt, "sql", "-r", "json", "-q", sql], cwd=repo, env=env,
-                          capture_output=True, text=True, timeout=300)
+                          capture_output=True, encoding="utf-8", timeout=300)
     if proc.returncode != 0:
         raise DoltError(f"dolt sql failed: {(proc.stderr or proc.stdout).strip()[:300]}")
     out = proc.stdout.strip()

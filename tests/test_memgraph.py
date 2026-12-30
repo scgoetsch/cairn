@@ -71,7 +71,7 @@ class ReplayTest(SyncCase):
         self.refresh(self.a)
         self.push(self.a, self.b)
         events = self.b / ".beads" / "events.jsonl"
-        last = json.loads(events.read_text().splitlines()[-1])
+        last = json.loads(events.read_text(encoding="utf-8").splitlines()[-1])
         forged = dict(last, id="ev-forged", kind="memory_deleted", memory_key="k2")
         with events.open("a", encoding="utf-8") as out:
             out.write(json.dumps(forged) + "\n")
@@ -99,10 +99,10 @@ class ReplayTest(SyncCase):
         ledger = self.workspace / "ledger.json"
         ledger.write_text(json.dumps({
             "k2": {"first_seen": "2026-01-01", "deleted_at": "2026-01-02"},
-            "bd-era": {"first_seen": "2026-02-01", "deleted_at": "2026-02-02"}}))
+            "bd-era": {"first_seen": "2026-02-01", "deleted_at": "2026-02-02"}}), encoding="utf-8")
         export = self.workspace / "all.jsonl"
-        export.write_text((self.a / ".beads" / "issues.jsonl").read_text()
-                          + (self.a / ".beads" / "memories.jsonl").read_text())
+        export.write_text((self.a / ".beads" / "issues.jsonl").read_text(encoding="utf-8")
+                          + (self.a / ".beads" / "memories.jsonl").read_text(encoding="utf-8"), encoding="utf-8")
         c = self.workspace / "c"
         c.mkdir()
         self.ok(c, "init", "--prefix", "t", "--from", str(export), "--ledger", str(ledger),
@@ -126,13 +126,13 @@ class HandBuiltReplayTest(WritableCase):
         root.mkdir()
         export = root / "export.jsonl"
         export.write_text("".join(json.dumps({"_type": "memory", "key": k, "value": v}) + "\n"
-                                  for k, v in memories.items()))
+                                  for k, v in memories.items()), encoding="utf-8")
         ev = root / "events.jsonl"
-        ev.write_text("".join(json.dumps(e) + "\n" for e in events))
+        ev.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
         argv = ["init", "--prefix", "t", "--from", str(export), "--events", str(ev),
                 "--actor", "alice"]
         if ledger is not None:
-            (root / "ledger.json").write_text(json.dumps(ledger))
+            (root / "ledger.json").write_text(json.dumps(ledger), encoding="utf-8")
             argv += ["--ledger", str(root / "ledger.json")]
         code, out, err = self.cli(*argv, cwd=root)
         self.assertEqual(code, 0, err)

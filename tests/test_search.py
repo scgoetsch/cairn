@@ -87,7 +87,7 @@ class StaleTest(StoreCase):
         self.git("init", "-q")
         (self.workspace / "tools").mkdir()
         for name in ("guard.sh", "kept.sh"):
-            (self.workspace / "tools" / name).write_text("x\n")
+            (self.workspace / "tools" / name).write_text("x\n", encoding="utf-8")
         self.git("add", "tools")
         self.git("commit", "-q", "-m", "add", when="2026-09-01T00:00:00Z")
         self.git("rm", "-q", "tools/guard.sh")

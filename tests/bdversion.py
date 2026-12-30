@@ -13,7 +13,7 @@ from typing import Tuple
 def bd_version() -> Tuple[int, ...]:
     if shutil.which("bd") is None:
         return ()
-    out = subprocess.run(["bd", "version"], capture_output=True, text=True).stdout
+    out = subprocess.run(["bd", "version"], capture_output=True, encoding="utf-8").stdout
     match = re.search(r"(\d+)\.(\d+)\.(\d+)", out)
     return tuple(int(x) for x in match.groups()) if match else ()
 

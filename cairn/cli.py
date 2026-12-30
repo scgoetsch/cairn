@@ -28,7 +28,7 @@ from . import merge as mergemod, search as searchmod, stale as stalemod
 from .importer import ENV_PREFIXES, SourceError, build_store, build_writable, read_jsonl
 from .queries import (LINKED_OMITS, allocator_seed, Snapshot, check, events_lines, export_lines,
                       history_events, memories, recall, stats)
-from .store import (GITIGNORE, SCHEMA_VERSION, STORE_DIRNAME, StoreError, db_path, find_store_dir,
+from .store import (write_lf, GITIGNORE, SCHEMA_VERSION, STORE_DIRNAME, StoreError, db_path, find_store_dir,
                     get_meta, init_store, load_config, migrate, nearest_store_dir, open_db, open_writable)
 from .writer import WriteConflict, WriteRefused, Writer
 
@@ -144,7 +144,7 @@ def ensure_store_dir(path: Path) -> None:
     path.mkdir(parents=True, exist_ok=True)
     ignore = path / ".gitignore"
     if not ignore.exists():
-        ignore.write_text(GITIGNORE, encoding="utf-8")
+        write_lf(ignore, GITIGNORE)
 
 
 # -- verbs ----------------------------------------------------------------
@@ -651,7 +651,7 @@ def cmd_export(args, start: Path) -> int:
     target = Path(args.output)
     temp = target.with_name(f"{target.name}.tmp-{os.getpid()}-{uuid.uuid4().hex[:8]}")
     try:
-        temp.write_text(text, encoding="utf-8")
+        write_lf(temp, text)
         os.replace(temp, target)
     finally:
         if temp.exists():
@@ -827,7 +827,7 @@ def cmd_shadow(args, start: Path) -> int:
 def git_config(key: str, start: Path) -> Optional[str]:
     try:
         proc = subprocess.run(["git", "config", key], cwd=start, capture_output=True,
-                              text=True, timeout=5)
+                              encoding="utf-8", timeout=5)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return proc.stdout.strip() or None
@@ -896,7 +896,7 @@ def record_prefix(store: Path, prefix: str) -> None:
     if data.get("prefix") == prefix:
         return
     data["prefix"] = prefix
-    path.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    write_lf(path, json.dumps(data, indent=2, sort_keys=True) + "\n")
 
 
 def cmd_sync(args, start: Path) -> int:
@@ -1069,7 +1069,7 @@ def cmd_seed_from_dolt(args, start: Path) -> int:
         raise Refused(str(exc)) from exc
     text = json.dumps(seed, indent=1, sort_keys=True) + "\n"
     if args.output:
-        Path(args.output).write_text(text, encoding="utf-8")
+        write_lf(Path(args.output), text)
         print(f"Seed written to {args.output}: bd {seed['bd_version'] or 'version unknown'}, "
               f"{len(seed['used_ids'])} ids ever issued ({len(seed['deleted_ids'])} deleted), "
               f"{len(seed['child_counters'])} child counters", file=sys.stderr)
@@ -1101,7 +1101,7 @@ def cmd_history_from_dolt(args, start: Path) -> int:
     dolthistory.write_events(merged, Path(args.output))
     text = dolthistory.manifest_json(manifest) + "\n"
     if args.manifest:
-        Path(args.manifest).write_text(text, encoding="utf-8")
+        write_lf(Path(args.manifest), text)
     else:
         sys.stderr.write(text)
     print(f"History written to {args.output}: {len(merged)} events ({len(merged) - len(earlier)} "
@@ -1887,7 +1887,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is not None:
             try:
-                reconfigure(encoding="utf-8", errors="replace")
+                # \n also on Windows: `cairn export > file` must be what `-o file` writes
+                reconfigure(encoding="utf-8", errors="replace", newline="\n")
             except (ValueError, OSError):
                 pass
 

@@ -86,7 +86,7 @@ def main() -> int:
     ap.add_argument("--show", type=int, default=40, help="differences to print")
     ap.add_argument("--trace", action="store_true", help="print every create with --parent/--id")
     args = ap.parse_args()
-    corpus = sorted(json.loads(Path(args.corpus).read_text()), key=lambda c: c.get("ts", ""))
+    corpus = sorted(json.loads(Path(args.corpus).read_text(encoding="utf-8")), key=lambda c: c.get("ts", ""))
     if args.limit:
         corpus = corpus[:args.limit]
 

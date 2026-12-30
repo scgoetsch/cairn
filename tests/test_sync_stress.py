@@ -16,7 +16,7 @@ SCRIPT = Path(__file__).resolve().parent.parent / "dev" / "sync-stress.py"
 class SyncStressTest(unittest.TestCase):
     def test_no_write_that_returned_is_lost_beside_a_sync(self) -> None:
         done = subprocess.run([sys.executable, str(SCRIPT), "6", "--json"], capture_output=True,
-                              text=True, check=False, timeout=300)
+                              encoding="utf-8", check=False, timeout=300)
         self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
         result = json.loads(done.stdout)
         self.assertEqual((result["lost"], result["no_store"]), (0, 0), result)
