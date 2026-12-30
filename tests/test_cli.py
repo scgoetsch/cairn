@@ -309,7 +309,9 @@ class LauncherTest(StoreCase):
             return json.loads(cmd(f"show {made} --json"))[0]["title"]
         cmd("init --prefix t")
         hard = "a (b) & c | d ^ e; it's 5!"
-        self.assertEqual(title(cmd(f'create --silent --actor a --title "{hard}"', options="/v:on")), hard)
+        self.assertEqual(title(cmd(f'create --silent --actor a --title "{hard}"')), hard)
+        # where ! is special; without a ^, which cmd itself then takes from the line it is given
+        self.assertEqual(title(cmd('create --silent --actor a --title "fix it!"', options="/v:on")), "fix it!")
         cmd("show t-none", 1)
         cmd("nonsense", 2)
         # without the py launcher (it is in C:/Windows), `python` is used
