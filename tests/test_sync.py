@@ -11,6 +11,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import unittest
 from pathlib import Path
 from unittest import mock
 
@@ -398,6 +399,21 @@ class QuickStateTest(SyncCase):
         self.assertFalse(self.stamp.exists())
         self.assertEqual([p.name for p in self.store.glob(".stamp-*")], [])
 
+    @unittest.skipIf(os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
+                     "needs a directory the process cannot write to")
+    def test_a_store_directory_that_cannot_be_written_still_answers(self):
+        """Third review of workspace-0quz: mkstemp was outside the try, so every read verb of a
+        store in a read-only directory ended in PermissionError."""
+        self.assertEqual(self.state(), syncmod.EQUAL)
+        self.stamp.unlink()
+        other = open_db(db_path(self.store))    # SQLite itself reads a WAL store in such a directory
+        self.addCleanup(other.close)            # only while its -shm exists: another process has it
+        os.chmod(self.store, 0o555)
+        self.addCleanup(os.chmod, self.store, 0o755)
+        code, out, err = self.cli("list", cwd=self.a)
+        self.assertEqual(code, 0, err)
+        self.assertFalse(self.stamp.exists())
+
     def test_nothing_is_cached_during_a_merge(self):
         real = syncmod.merging
         syncmod.merging = lambda store_dir: True
@@ -618,3 +634,59 @@ class SwapTest(SyncCase):
         syncmod._swap_in(self.db, fresh, judged)
         with contextlib.closing(open_db(self.db)) as conn:
             self.assertIsNone(syncmod._hit(conn, self.b / ".cairn", path))
+
+
+class OpenTest(SyncCase):
+    """Third review of workspace-0quz: what opening a store says and holds."""
+
+    def test_a_reader_of_a_store_not_in_wal_holds_no_lock(self):
+        """open_db keeps one view of a writable store, which in WAL blocks nobody. A writable store
+        in another journal mode (between `init --from` naming it and switching it) is read without
+        a held transaction: the next writer could not switch or write under it."""
+        path = db_path(self.a / ".cairn")
+        conn = sqlite3.connect(path)
+        self.assertEqual(conn.execute("PRAGMA journal_mode = DELETE").fetchone()[0], "delete")
+        conn.close()
+        reader = open_db(path)
+        self.addCleanup(reader.close)
+        self.assertFalse(reader.in_transaction)
+        open_writable(path).close()
+        self.assertEqual(sqlite3.connect(path).execute("PRAGMA journal_mode").fetchone()[0], "wal")
+
+    def test_a_reader_of_a_wal_store_keeps_its_view(self):
+        reader = open_db(db_path(self.a / ".cairn"))
+        self.addCleanup(reader.close)
+        self.assertTrue(reader.in_transaction)
+
+    def test_an_imported_store_has_wal_before_it_has_its_name(self):
+        from cairn import importer
+        self.started()
+        seen = []
+        real = importer.place
+        def placing(temp, target):
+            seen.append(sqlite3.connect(temp).execute("PRAGMA journal_mode").fetchone()[0])
+            return real(temp, target)
+        with mock.patch.object(importer, "place", placing):
+            self.ok(self.b, "sync")
+        self.assertEqual(seen, ["wal"])
+        self.assertEqual([p.name for p in (self.b / ".cairn").glob("cairn.db.*")], [])
+
+    def test_a_locked_store_is_not_called_no_store(self):
+        path = db_path(self.a / ".cairn")
+        conn = sqlite3.connect(path)
+        conn.execute("PRAGMA journal_mode = DELETE")
+        conn.execute("BEGIN EXCLUSIVE")
+        self.addCleanup(conn.close)
+        with mock.patch("cairn.store.BUSY_TIMEOUT_MS", 50):
+            with self.assertRaises(StoreError) as caught:
+                open_writable(path)
+        self.assertIn("cannot open", str(caught.exception))
+        self.assertIn("run this again", str(caught.exception))
+        self.assertNotIn("is not a cairn store", str(caught.exception))
+
+    def test_a_write_on_a_fresh_clone_names_sync_not_init(self):
+        self.started()
+        code, _, err = self.cli("create", "--title", "x", "--actor", "bob", cwd=self.b)
+        self.assertEqual(code, 2)
+        self.assertIn("cairn sync", err)
+        self.assertNotIn("cairn init", err)

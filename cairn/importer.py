@@ -20,6 +20,7 @@ are reported instead of raised:
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -698,15 +699,16 @@ def build_writable(target: Path, export_path: Path, prefix: str, *,
         conn.commit()
         conn.close()
         conn = None
-        try:
+        open_writable(temp).close()  # WAL on before it has the name: a reader of a writable store
+        try:                         # that is not in WAL would lock writers out
             place(temp, target)      # atomic, and fails rather than replace a store
         except FileExistsError as exc:
             raise StoreError(f"{target} already exists") from exc
-        open_writable(target).close()  # WAL on, and the result opens as a writable store
+        open_writable(target).close()  # the result opens as a writable store
         return report
     finally:
         if conn is not None:
             conn.close()
-        for leftover in (temp, temp.with_name(temp.name + "-journal")):
-            if leftover.exists():
-                leftover.unlink()
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            with contextlib.suppress(OSError):         # must not hide the build's own outcome
+                temp.with_name(temp.name + suffix).unlink()

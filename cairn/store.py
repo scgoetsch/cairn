@@ -233,15 +233,29 @@ def create_db(path: Path) -> sqlite3.Connection:
     return conn
 
 
+def _exports_but_no_database(path: Path) -> None:
+    """StoreError when the tracked exports are there and the database at `path` is not: a fresh
+    clone, where `cairn init` would start an empty store beside a history."""
+    for exports in (path.parent, path.parent.parent / ".beads"):
+        if (exports / "allocator.json").is_file() or (exports / "events.jsonl").is_file():
+            raise StoreError(f"no store database at {path} (a fresh clone?) — run `cairn sync` "
+                             f"to build it from the tracked exports in {exports.name}/")
+
+
+def _open_error(path: Path, exc: sqlite3.DatabaseError) -> StoreError:
+    """A database that cannot be read now (in use, not permitted) is not one that is no store."""
+    if isinstance(exc, sqlite3.OperationalError) and "no such table" not in str(exc):
+        again = "; another process is using it, run this again" if "locked" in str(exc) else ""
+        return StoreError(f"cannot open {path}: {exc}{again}")
+    return StoreError(f"{path} is not a cairn store: {exc}")
+
+
 def open_db(path: Path) -> sqlite3.Connection:
     """Open an existing store read-only, on one view of it: everything read through the connection
     is the store as it was at the first read, whatever is written meanwhile (`cairn sync` rewrites
     every row). Read verbs never write."""
     if not path.is_file():
-        for exports in (path.parent, path.parent.parent / ".beads"):
-            if (exports / "allocator.json").is_file() or (exports / "events.jsonl").is_file():
-                raise StoreError(f"no store database at {path} (a fresh clone?) — run `cairn sync` "
-                                 f"to build it from the tracked exports in {exports.name}/")
+        _exports_but_no_database(path)
         raise StoreError(
             f"no store database at {path} — run `cairn shadow sync` to build it")
     # as_uri() percent-encodes the path; a raw path containing '?', '#' or '%'
@@ -255,12 +269,13 @@ def open_db(path: Path) -> sqlite3.Connection:
             "SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
     except sqlite3.DatabaseError as exc:
         conn.close()
-        raise StoreError(f"{path} is not a cairn store: {exc}") from exc
+        raise _open_error(path, exc) from exc
     try:
         check_version(path, None if row is None else row["value"])
-        if get_meta(conn, "writable") != "1":
+        if (get_meta(conn, "writable") != "1"
+                or conn.execute("PRAGMA journal_mode").fetchone()[0] != "wal"):
             conn.commit()      # a shadow is replaced as a file, and without WAL a view blocks writers
-    except StoreError:
+    except BaseException:
         conn.close()
         raise
     return conn
@@ -295,6 +310,7 @@ def open_writable(path: Path) -> sqlite3.Connection:
     keep reading while a write runs; busy_timeout so concurrent writers wait
     instead of failing. Autocommit mode: the caller opens BEGIN IMMEDIATE."""
     if not path.is_file():
+        _exports_but_no_database(path)
         raise StoreError(f"no store database at {path} — run `cairn init` to create one")
     # mode=rw: a plain connect would create an empty database if the file went away since the check
     # (cairn before 0.13.1 renamed it during a sync; workspace-jmgr).
@@ -319,7 +335,7 @@ def open_writable(path: Path) -> sqlite3.Connection:
         conn.execute("PRAGMA synchronous = NORMAL")
     except sqlite3.DatabaseError as exc:
         conn.close()
-        raise StoreError(f"{path} is not a cairn store: {exc}") from exc
+        raise _open_error(path, exc) from exc
     except StoreError:
         conn.close()
         raise

@@ -322,7 +322,10 @@ def _write_stamp(conn: sqlite3.Connection, store_dir: Path, path: Path, before: 
                      first=lines[0], last=lines[-1])
     except OSError:
         return
-    fd, tmp = tempfile.mkstemp(dir=store_dir, prefix=".stamp-")
+    try:
+        fd, tmp = tempfile.mkstemp(dir=store_dir, prefix=".stamp-")
+    except OSError:                                   # a store directory that cannot be written to
+        return
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(stamp, f)
@@ -501,7 +504,7 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
             backup = _swap_in(path, fresh, judged)
         finally:
             for leftover in (fresh, Path(f"{fresh}-wal"), Path(f"{fresh}-shm")):
-                if leftover.exists():
+                with contextlib.suppress(OSError):     # must not hide the swap's own outcome
                     leftover.unlink()
     return SyncResult(state, detail, rebuilt=True, backup=backup, warnings=tuple(report.warnings))
 
