@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import subprocess
@@ -298,3 +299,63 @@ class LauncherTest(StoreCase):
         finally:
             os.close(write_end)
         self.assertEqual((proc.returncode, proc.stderr), (141, ""))
+
+
+class StartupTest(StoreCase):
+    """A verb pays only for itself (workspace-fbwp): its own part of the command line, the modules it
+    needs. Both shortcuts must be invisible."""
+
+    @staticmethod
+    def verbs(parser):
+        return next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction)).choices
+
+    def test_one_verbs_parser_is_the_one_in_the_full_command_line(self):
+        def shape(parser):
+            return ([{k: v for k, v in vars(a).items() if k != "container"} for a in parser._actions],
+                    parser._defaults, parser.format_help(),
+                    [(g.required, [a.dest for a in g._group_actions]) for g in parser._mutually_exclusive_groups])
+        full = self.verbs(cli_module.build_parser())
+        self.assertEqual(set(full), cli_module.VERBS)
+        for name in full:
+            with self.subTest(name):
+                alone = self.verbs(cli_module.build_parser(name))
+                self.assertEqual(list(alone), [name])
+                self.assertEqual(repr(shape(alone[name])), repr(shape(full[name])))
+
+    def test_the_shortcut_is_taken_only_when_the_verb_is_plain(self):
+        for argv, verb in ((["show", "x"], "show"), (["--json", "-C", "d", "list"], "list"),
+                           (["--directory", "show", "list"], "list"), (["-C", "show"], None), ([], None),
+                           (["--help"], None), (["--dir", "show", "list"], None), (["-Cd", "show"], None),
+                           (["--directory=d", "show"], None), (["nonsense"], None), (["--version"], None)):
+            with self.subTest(argv):
+                self.assertEqual(cli_module._plain_verb(argv), verb)
+
+    def test_read_verbs_do_not_load_what_only_other_verbs_need(self):
+        self.assertEqual(self.cli("init", "--prefix", "t")[0], 0)
+        self.assertEqual(self.cli("create", "--title", "one", "--actor", "a")[0], 0)
+        # urllib.request: Path.as_uri imports it, and http and ssl with it, to quote one path
+        heavy = ("shadow", "doltseed", "dolthistory", "merge", "importer", "writer", "memgraph")
+        for argv in (["cue", "--running", "ls"], ["show", "t-1"], ["list"], ["memories"], ["export", "--all"]):
+            code = (f"import sys; from cairn import cli; cli.main({['-C', str(self.workspace), *argv]!r}); "
+                    f"print([m for m in {heavy!r} if 'cairn.' + m in sys.modules] + "
+                    f"[m for m in ('urllib.request', 'ssl') if m in sys.modules], file=sys.stderr)")
+            done = subprocess.run([sys.executable, "-c", code], capture_output=True, encoding="utf-8",
+                                  cwd=Path(cli_module.__file__).parent.parent, check=False)
+            with self.subTest(argv[0]):
+                self.assertEqual(done.stderr.strip().splitlines()[-1:], ["[]"], done.stderr)
+
+
+class SqliteUriTest(StoreCase):
+    def test_a_store_under_any_name_opens_and_no_other_file_appears(self):
+        names = ["plain", "with space", "100%", "%41", "a#b", "Größe €", "a&b=c;d", "it's"]
+        if os.name != "nt":                           # not allowed in a Windows file name
+            names += ["what?", "a?mode=rwc", 'q"q', "back\\slash"]
+        for name in names:
+            with self.subTest(name):
+                home = self.workspace / name
+                home.mkdir()
+                for argv in (["init", "--prefix", "t"], ["create", "--title", "one", "--actor", "a"], ["list"]):
+                    code, _, err = self.cli(*argv, cwd=home)
+                    self.assertEqual(code, 0, err)
+                self.assertEqual(self.cli("count", cwd=home)[1].strip(), "1")
+        self.assertEqual(sorted(p.name for p in self.workspace.iterdir()), sorted(names))

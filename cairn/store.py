@@ -258,9 +258,9 @@ def open_db(path: Path) -> sqlite3.Connection:
         _exports_but_no_database(path)
         raise StoreError(
             f"no store database at {path} — run `cairn shadow sync` to build it")
-    # as_uri() percent-encodes the path; a raw path containing '?', '#' or '%'
+    # sqlite_uri() percent-encodes the path; a raw path containing '?', '#' or '%'
     # would be misread as URI syntax.
-    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+    conn = sqlite3.connect(sqlite_uri(path, "ro"), uri=True)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     try:
@@ -295,6 +295,13 @@ def init_store(path: Path, prefix: str) -> sqlite3.Connection:
     return open_writable(path)
 
 
+def sqlite_uri(path: Path, mode: str) -> str:
+    """`path` as SQLite's file: URI. Not Path.as_uri(): it imports urllib.request, and with it http and
+    ssl, 10 to 15 ms on every verb (workspace-fbwp). Only %, ? and # mean something in such a URI."""
+    name = path.resolve().as_posix().replace("%", "%25").replace("?", "%3f").replace("#", "%23")
+    return f"file://{'' if name.startswith('/') else '/'}{name}?mode={mode}"      # file:///C:/... on Windows
+
+
 def write_lf(path: Path, text: str) -> None:
     r"""A file that may go into git: UTF-8 with \n on every platform. Path.write_text gives \r\n on
     Windows, and two clones would then commit different bytes for one history."""
@@ -321,7 +328,7 @@ def open_writable(path: Path) -> sqlite3.Connection:
     # mode=rw: a plain connect would create an empty database if the file went away since the check
     # (cairn before 0.13.1 renamed it during a sync; workspace-jmgr).
     try:
-        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, isolation_level=None,
+        conn = sqlite3.connect(sqlite_uri(path, "rw"), uri=True, isolation_level=None,
                                timeout=BUSY_TIMEOUT_MS / 1000)
     except sqlite3.OperationalError as exc:
         raise StoreError(f"cannot open {path}: {exc}; if `cairn sync` is replacing it, "
@@ -377,7 +384,7 @@ def migrate(path: Path, *, migrations: Optional[Mapping[int, Sequence[str]]] = N
     if not path.is_file():
         raise StoreError(f"no store database at {path}")
     try:                                               # mode=rw: never make an empty database
-        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, isolation_level=None,
+        conn = sqlite3.connect(sqlite_uri(path, "rw"), uri=True, isolation_level=None,
                                timeout=BUSY_TIMEOUT_MS / 1000)
     except sqlite3.OperationalError as exc:
         raise _open_error(path, exc) from exc

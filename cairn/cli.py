@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import datetime
+import importlib
 import json
 import os
 import signal
@@ -23,14 +24,27 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
-from . import PROG, __version__, cues, doltseed, links, memgraph, prime, shadow, sync as syncmod, timeutil
-from . import merge as mergemod, search as searchmod, stale as stalemod
-from .importer import ENV_PREFIXES, SourceError, build_store, build_writable, read_jsonl
+from . import PROG, __version__, cues, links, sync as syncmod, timeutil
 from .queries import (LINKED_OMITS, allocator_seed, Snapshot, check, events_lines, export_lines,
                       history_events, memories, recall, stats)
 from .store import (write_lf, GITIGNORE, SCHEMA_VERSION, STORE_DIRNAME, StoreError, db_path, find_store_dir,
                     get_meta, init_store, load_config, migrate, nearest_store_dir, open_db, open_writable)
-from .writer import WriteConflict, WriteRefused, Writer
+
+
+class _Lazy:
+    """A module of this package, imported when one of its names is first used. Hooks run `cairn cue`
+    before every command an agent runs, so a verb pays only for what it needs (workspace-fbwp)."""
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    def __getattr__(self, attribute: str) -> Any:
+        return getattr(importlib.import_module(f"{__package__}.{self._name}"), attribute)
+
+
+dolthistory, doltseed, importer, memgraph, prime, shadow = (
+    _Lazy(n) for n in ("dolthistory", "doltseed", "importer", "memgraph", "prime", "shadow"))
+mergemod, searchmod, stalemod, writermod = (_Lazy(n) for n in ("merge", "search", "stale", "writer"))
 
 GLYPH = {"open": "○", "in_progress": "◐", "blocked": "●", "closed": "✓", "deferred": "❄"}
 LEGEND = "Status: ○ open  ◐ in_progress  ● blocked  ✓ closed  ❄ deferred"
@@ -42,6 +56,12 @@ UNSUPPORTED_VERBS = {
     "dolt": "there is no Dolt here; refresh the exports in .cairn/, commit them, and `git push`",
     "vc": "there is no Dolt here; history is `cairn history ID`, and git carries the exports",
     "sql": "read .cairn/cairn.db with sqlite3 (read-only), or use the --json verbs"}
+# Every verb build_parser defines; tests compare the two.
+VERBS = frozenset(
+    "where stats ready list children count status version blocked show memories related recall "
+    "history prime export check cue search import shadow init migrate seed-from-dolt "
+    "history-from-dolt create q assign priority tag unclaim label link update close reopen note comment comments "
+    "defer undefer delete dep remember sync merge verify forget".split())
 SORT_FIELDS = {"priority": "priority", "created": "created_at", "updated": "updated_at",
                "closed": "closed_at", "status": "status", "id": "id", "title": "title",
                "type": "issue_type", "assignee": "assignee"}
@@ -740,7 +760,7 @@ def cmd_import(args, start: Path) -> int:
             raise Refused(f"no such file: {option}")
     store = find_store_dir(start) or start / STORE_DIRNAME
     ensure_store_dir(store)
-    report = build_store(
+    report = importer.build_store(
         db_path(store), Path(args.file),
         interactions_path=Path(args.interactions) if args.interactions else None,
         ledger_path=Path(args.ledger) if args.ledger else None,
@@ -845,23 +865,23 @@ def resolve_actor(args, start: Path, *, claim: bool = False) -> str:
     return git_config("user.name", start) or os.environ.get("USER") or ""
 
 
-def open_writer(args, start: Path, *, claim: bool = False) -> Writer:
+def open_writer(args, start: Path, *, claim: bool = False) -> writermod.Writer:
     store = store_dir_or_fail(start)
     path = db_path(store)
-    inode = os.stat(path).st_ino if path.is_file() else 0    # before the open: see Writer.__init__
+    inode = os.stat(path).st_ino if path.is_file() else 0    # before the open: see writermod.Writer.__init__
     conn = open_writable(path)
     _OPEN.append(conn)
     state = syncmod.quick_state(conn, store)
     if state in (syncmod.BEHIND, syncmod.DIVERGED):
         raise Refused(f"write refused: {stale(state, conn, store)}")
     prefixes = [*load_config(store).get("issue_prefixes", []),
-                *(p.strip() for p in os.environ.get(ENV_PREFIXES, "").split(",") if p.strip())]
-    return Writer(conn, actor=resolve_actor(args, start, claim=claim),
+                *(p.strip() for p in os.environ.get(importer.ENV_PREFIXES, "").split(",") if p.strip())]
+    return writermod.Writer(conn, actor=resolve_actor(args, start, claim=claim),
                   owner=git_config("user.email", start), issue_prefixes=prefixes,
                   db_file=path, db_inode=inode)
 
 
-def report_issues(args, writer: Writer, ids: Sequence[str], verb: str, extra: str = "",
+def report_issues(args, writer: writermod.Writer, ids: Sequence[str], verb: str, extra: str = "",
                   snap: Optional[Snapshot] = None, *, shape: str = "write",
                   single: bool = False) -> int:
     """The confirmation lines. Only --json needs a snapshot, scoped to the written issues: the
@@ -1017,7 +1037,7 @@ def cmd_init(args, start: Path) -> int:
         if not args.quiet:
             print(f"Initialised a writable cairn store at {store} (prefix {args.prefix})")
         return 0
-    report = build_writable(
+    report = importer.build_writable(
         db_path(store), Path(args.source), args.prefix,
         seed_path=Path(args.seed) if args.seed else None, bd_version=args.bd_version,
         interactions_path=Path(args.interactions) if args.interactions else None,
@@ -1081,13 +1101,12 @@ def cmd_seed_from_dolt(args, start: Path) -> int:
 
 
 def cmd_history_from_dolt(args, start: Path) -> int:
-    from . import dolthistory
     output = Path(args.output)
     if output.exists():
         raise Refused(f"{output} exists; this verb writes a new file (on a store that is already "
                       "cairn, the history is spliced into its events file by hand, never "
                       "written over it)")
-    export = [r for _, r in read_jsonl(Path(args.export))]
+    export = [r for _, r in importer.read_jsonl(Path(args.export))]
     try:
         with dolthistory.dolt_copy(Path(args.source), args.dolt) as (repo, query):
             events, manifest = dolthistory.read_history(query, export=export, source=str(repo))
@@ -1185,7 +1204,7 @@ def settle_text(key: str) -> str:
             f"  Still true exactly as written: cairn verify {key}")
 
 
-def remind_of_memories(writer: Writer, closed: Sequence[str]) -> None:
+def remind_of_memories(writer: writermod.Writer, closed: Sequence[str]) -> None:
     """On stderr, the memories that name an issue just closed and were not written or verified
     around now. The one closing it knows whether they still hold; whoever recalls them later
     does not. The same findings as `check --stale`, at the moment they arise."""
@@ -1373,7 +1392,7 @@ def cmd_label(args, start: Path) -> int:
     writer = open_writer(args, start)
     for issue_id in words[:-1]:           # before any write: a label typed as an id changes nothing
         if writer.conn.execute("SELECT 1 FROM issues WHERE id = ?", (issue_id,)).fetchone() is None:
-            raise WriteConflict(f'no issue found matching "{issue_id}" (several labels go in one '
+            raise writermod.WriteConflict(f'no issue found matching "{issue_id}" (several labels go in one '
                                 f"comma-separated argument: label {args.action} ID a,b)")
     add, out = args.action == "add", []
     for issue_id in words[:-1]:
@@ -1487,7 +1506,21 @@ def cmd_forget(args, start: Path) -> int:
 
 # -- argument parsing -------------------------------------------------------
 
-def build_parser() -> argparse.ArgumentParser:
+class _NotBuilt:
+    """Stands in for the parser of a verb that was not asked for."""
+
+    def add_argument(self, *_args: Any, **_kwargs: Any) -> None:
+        pass
+
+    set_defaults = add_argument
+
+    def add_mutually_exclusive_group(self, **_kwargs: Any) -> "_NotBuilt":
+        return self
+
+
+def build_parser(only: Optional[str] = None) -> argparse.ArgumentParser:
+    """The command line. With `only`, just that verb's part: the thirty-odd verbs take 13 ms to build,
+    more than most of them take to answer (workspace-fbwp)."""
     parser = argparse.ArgumentParser(
         prog=PROG,
         description="Agent-facing work and memory store: a read-only shadow of bd, "
@@ -1504,7 +1537,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     class _Sub:
         @staticmethod
-        def add_parser(name: str, **kwargs: Any) -> argparse.ArgumentParser:
+        def add_parser(name: str, **kwargs: Any) -> Any:
+            if only is not None and name != only:
+                return _NotBuilt()
             return verbs.add_parser(name, parents=[common], **kwargs)
 
     sub = _Sub()
@@ -1602,7 +1637,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(func=cmd_history)
 
     p = sub.add_parser("prime", help="session priming payload, held to a byte budget")
-    p.add_argument("--budget", type=int, default=prime.DEFAULT_BUDGET)
+    p.add_argument("--budget", type=int, default=prime.DEFAULT_BUDGET if only in (None, "prime") else 0)
     p.set_defaults(func=cmd_prime)
 
     p = sub.add_parser("export", help="JSONL export in bd's row format, sorted")
@@ -1647,16 +1682,17 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hot", help="hot list: one memory key per line")
     p.set_defaults(func=cmd_import)
 
-    p = sub.add_parser("shadow", help="mirror bd and compare answers with it")
-    p.add_argument("action", choices=("sync", "diff", "run", "status"))
-    p.add_argument("--bd", default="bd", help="bd executable (default: bd)")
-    p.add_argument("-q", "--quiet", action="store_true",
-                   help="print nothing when cairn and bd agree")
-    p.add_argument("--deadline", type=float, metavar="SECONDS",
-                   help=f"time budget for all bd calls (run: "
-                        f"{shadow.DEFAULT_DEADLINE_SECONDS:g}s, sync/diff: "
-                        f"{shadow.MANUAL_DEADLINE_SECONDS:g}s)")
-    p.set_defaults(func=cmd_shadow)
+    if only in (None, "shadow"):             # its help names constants of a module of its own
+        p = sub.add_parser("shadow", help="mirror bd and compare answers with it")
+        p.add_argument("action", choices=("sync", "diff", "run", "status"))
+        p.add_argument("--bd", default="bd", help="bd executable (default: bd)")
+        p.add_argument("-q", "--quiet", action="store_true",
+                       help="print nothing when cairn and bd agree")
+        p.add_argument("--deadline", type=float, metavar="SECONDS",
+                       help=f"time budget for all bd calls (run: "
+                            f"{shadow.DEFAULT_DEADLINE_SECONDS:g}s, sync/diff: "
+                            f"{shadow.MANUAL_DEADLINE_SECONDS:g}s)")
+        p.set_defaults(func=cmd_shadow)
 
     # Write verbs: writable stores only (cairn init).
     def writer_parser(name: str, help_text: str) -> argparse.ArgumentParser:
@@ -1881,6 +1917,15 @@ def _first_verb(argv: Sequence[str]) -> Optional[str]:
     return None
 
 
+def _plain_verb(argv: Sequence[str]) -> Optional[str]:
+    """The verb, when nothing but -C DIR and --json comes before it; None when argparse has to see
+    every verb to answer (--help, an unknown verb, an abbreviated or misspelt option)."""
+    rest = list(argv)
+    while rest and rest[0] in ("--json", "-C", "--directory"):
+        del rest[:1 if rest[0] == "--json" else 2]
+    return rest[0] if rest and rest[0] in VERBS else None
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     for stream in (sys.stdout, sys.stderr):      # glyphs must not crash an ASCII locale
@@ -1896,7 +1941,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if verb in UNSUPPORTED_VERBS:
         return refuse_write(verb)
 
-    parser = build_parser()
+    parser = build_parser(_plain_verb(argv))
     args = parser.parse_args(argv)
     if not getattr(args, "func", None):
         parser.print_help()
@@ -1916,10 +1961,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         code = args.func(args, start)
         sys.stdout.flush()      # a reader that went away surfaces here, not at interpreter exit
         return code
-    except (StoreError, SourceError, shadow.BdError, Refused, WriteRefused) as exc:
+    except (StoreError, importer.SourceError, shadow.BdError, Refused, writermod.WriteRefused) as exc:
         print(f"{PROG}: error: {exc}", file=sys.stderr)
         return 2
-    except WriteConflict as exc:
+    except writermod.WriteConflict as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return 1
     except BrokenPipeError:

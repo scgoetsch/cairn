@@ -34,7 +34,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, 
 
 from . import links, timeutil
 from .queries import DEP_ORDERS, EXPORT_KEY_ORDER, export_lines
-from .store import STATUSES, StoreError, create_db, open_writable, place
+from .store import sqlite_uri, STATUSES, StoreError, create_db, open_writable, place
 
 ISSUE_COLUMNS = (
     "id", "title", "description", "design", "acceptance_criteria", "notes",
@@ -578,7 +578,7 @@ def refuse_if_writable(target: Path) -> None:
     if not target.is_file():
         return
     try:
-        conn = sqlite3.connect(target.resolve().as_uri() + "?mode=ro", uri=True)
+        conn = sqlite3.connect(sqlite_uri(target, "ro"), uri=True)
         try:
             row = conn.execute("SELECT value FROM meta WHERE key = 'writable'").fetchone()
         finally:

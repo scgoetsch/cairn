@@ -29,14 +29,11 @@ import json
 import os
 import sqlite3
 import subprocess
-import tempfile
 import time
 import uuid
-from dataclasses import dataclass
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import List, NamedTuple, Optional, Tuple
 
-from .importer import build_writable
 from .queries import event_object, events_lines, go_json
 from .store import (DB_FILENAME, StoreError, db_path, get_meta, load_config, open_db, open_writable,
                     place)
@@ -290,6 +287,7 @@ def _write_stamp(conn: sqlite3.Connection, store_dir: Path, path: Path, before: 
                      first=lines[0], last=lines[-1])
     except OSError:
         return
+    import tempfile
     try:
         fd, tmp = tempfile.mkstemp(dir=store_dir, prefix=".stamp-")
     except OSError:                                   # a store directory that cannot be written to
@@ -408,8 +406,7 @@ def resolve_prefix(store_dir: Path) -> str:
                      f"issues.jsonl holds {len(roots)}): run `cairn init -p PREFIX --from ...`")
 
 
-@dataclass
-class SyncResult:
+class SyncResult(NamedTuple):
     state: str
     detail: str
     rebuilt: bool = False
@@ -458,6 +455,8 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
     if not (beads / ISSUES).is_file():
         raise StoreError(f"nothing to rebuild from: {beads} lacks {ISSUES}")
     prefix = resolve_prefix(store_dir)
+    import tempfile                                   # these two only here: every verb imports this module
+    from .importer import build_writable
     with tempfile.TemporaryDirectory(prefix="cairn-sync-") as tmp:
         source = Path(tmp) / "export.jsonl"
         with source.open("w", encoding="utf-8") as out:
