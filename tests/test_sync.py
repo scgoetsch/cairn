@@ -639,19 +639,24 @@ class SwapTest(SyncCase):
 class OpenTest(SyncCase):
     """Third review of workspace-0quz: what opening a store says and holds."""
 
+    @staticmethod
+    def journal(path, change: str = "") -> str:
+        """The journal mode, through a connection that is closed again: on Windows an open one
+        keeps the file from being renamed or removed."""
+        with contextlib.closing(sqlite3.connect(path)) as conn:
+            return conn.execute(f"PRAGMA journal_mode{change}").fetchone()[0]
+
     def test_a_reader_of_a_store_not_in_wal_holds_no_lock(self):
         """open_db keeps one view of a writable store, which in WAL blocks nobody. A writable store
         in another journal mode (between `init --from` naming it and switching it) is read without
         a held transaction: the next writer could not switch or write under it."""
         path = db_path(self.a / ".cairn")
-        conn = sqlite3.connect(path)
-        self.assertEqual(conn.execute("PRAGMA journal_mode = DELETE").fetchone()[0], "delete")
-        conn.close()
+        self.assertEqual(self.journal(path, " = DELETE"), "delete")
         reader = open_db(path)
         self.addCleanup(reader.close)
         self.assertFalse(reader.in_transaction)
         open_writable(path).close()
-        self.assertEqual(sqlite3.connect(path).execute("PRAGMA journal_mode").fetchone()[0], "wal")
+        self.assertEqual(self.journal(path), "wal")
 
     def test_a_reader_of_a_wal_store_keeps_its_view(self):
         reader = open_db(db_path(self.a / ".cairn"))
@@ -664,7 +669,7 @@ class OpenTest(SyncCase):
         seen = []
         real = importer.place
         def placing(temp, target):
-            seen.append(sqlite3.connect(temp).execute("PRAGMA journal_mode").fetchone()[0])
+            seen.append(self.journal(temp))
             return real(temp, target)
         with mock.patch.object(importer, "place", placing):
             self.ok(self.b, "sync")
