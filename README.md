@@ -777,8 +777,11 @@ done, 1 arguably stale, 1 a provenance reference that stays true.
 ## Tests
 
 ```bash
-python3 -m unittest discover -s tests -t .
+python3 dev/run-tests.py                  # or: python3 -m unittest discover -s tests -t .
 ```
+
+runs the suite with one process per test class, as many at a time as there are cores, and
+treats text read or written without naming an encoding as an error (Python 3.10 on).
 
 Real SQLite stores in temp directories; bd is replaced by a stub whose answers
 are written by hand and which rejects any query whose flags differ from the
@@ -790,8 +793,15 @@ python3 dev/sync-stress.py 150            # --control: the 0.13.0 swap, which lo
 
 runs writers, a reader and two `cairn sync` on one store that is behind, round after
 round, and fails when a write that returned is not in the store afterwards. The suite
-runs it for six seconds; CI (`.github/workflows/ci.yml`) for 150 on Linux, macOS and
-Windows, where the whole suite runs on Linux only.
+runs it for six seconds; CI (`.github/workflows/ci.yml`) for 150. CI runs both the suite and
+the stress test on Linux, macOS and Windows; on Windows the tests that stand in for `bd` and
+`dolt` with a script are skipped.
+
+```bash
+python3 dev/bench.py CHECKOUT [CAIRN ...]  # e.g. an older cairn's bin/cairn beside this one
+```
+
+prints how long the everyday read verbs take on a real store, start-up included.
 
 ```bash
 CAIRN_TEST_WITH_BD=1 python3 -m unittest tests.test_bd_integration
