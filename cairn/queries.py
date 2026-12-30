@@ -245,6 +245,16 @@ class Snapshot:
         rows, their neighbours' rows and edges, the parent chain above them), not the whole
         store (workspace-7m8.25). Every answer about one of them is the full snapshot's; an
         answer about any other issue is not, so read only these through it."""
+        own = not conn.in_transaction         # one view for all the reads: a `cairn sync` between
+        if own:                               # two of them would renumber the rows
+            conn.execute("BEGIN")
+        try:
+            self._load(conn, around)
+        finally:
+            if own:
+                conn.execute("COMMIT")
+
+    def _load(self, conn: sqlite3.Connection, around: Optional[Iterable[str]]) -> None:
         if around is None:
             issues_sql, deps_sql, scoped_sql, params = (
                 "SELECT * FROM issues", "SELECT * FROM dependencies", "", ())

@@ -37,8 +37,7 @@ from typing import List, Optional, Tuple
 
 from .importer import build_writable
 from .queries import event_object, events_lines, go_json
-from .store import (BUSY_TIMEOUT_MS, DB_FILENAME, StoreError, db_path, get_meta, load_config, open_db,
-                    open_writable)
+from .store import DB_FILENAME, StoreError, db_path, get_meta, load_config, open_db, open_writable
 
 EXPORTS_DIRNAME = ".beads"            # where they lived before 0.7.0 (bd's directory)
 ISSUES, MEMORIES, ALLOCATOR, EVENTS = "issues.jsonl", "memories.jsonl", "allocator.json", "events.jsonl"
@@ -492,74 +491,85 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
 
 
 def _swap_in(path: Path, fresh: Path, judged: int, events: int) -> Optional[Path]:
-    """Replace the database at `path` with `fresh`, holding the old store's write lock so no
-    write lands in between; the old file (and its -wal) is kept beside it. `judged` and `events`
-    are the inode and the number of events of the store that was found behind: another one, or one
-    written to since, is not replaced. A writer that was already waiting on the old file finds it
-    replaced and refuses (Writer.transaction)."""
+    """Give the store at `path` the content of `fresh`, in one transaction of its own database; a
+    copy of what it held is kept beside it. `judged` and `events` are the inode and the number of
+    events of the store that was found behind: another one, or one written to since, is refused.
+
+    The file itself is never moved. Renaming it, as this did before 0.13.1, needs every program to
+    have closed it on Windows, and left a moment without a store in which another process could
+    make an empty one, take the repo for a fresh clone, or write to the old file (workspace-0quz,
+    workspace-jmgr). Now a reader sees the old content or the new, a write that waited for the lock
+    lands on the new, and a crash leaves the old."""
     if not path.exists():
-        os.link(fresh, path)
+        _place(fresh, path)
         return None
-    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-    backup = path.with_name(f"{path.name}.before-sync-{stamp}")
-    if backup.exists():
-        backup = backup.with_name(f"{backup.name}-{uuid.uuid4().hex[:8]}")
-    if os.name == "nt":
-        return _swap_in_closed(path, fresh, judged, events, backup)
     conn = open_writable(path)
+    backup = None
     try:
-        conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn.execute("PRAGMA foreign_keys = OFF")      # cannot change inside a transaction
+        conn.execute("ATTACH DATABASE ? AS fresh", (str(fresh),))
         conn.execute("BEGIN IMMEDIATE")
         if (os.stat(path).st_ino != judged
-                or conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] != events):
+                or conn.execute("SELECT COUNT(*) FROM main.events").fetchone()[0] != events):
             raise StoreError("a write landed while the store was being rebuilt; run `cairn sync` again")
-        os.replace(path, backup)
-        for suffix in ("-wal", "-shm"):
-            side = Path(f"{path}{suffix}")
-            if side.exists():
-                os.replace(side, Path(f"{backup}{suffix}"))
-        os.link(fresh, path)
-        conn.execute("ROLLBACK")
+        backup = _backup(path)
+        _copy_content(conn)
+        conn.execute("COMMIT")
+    except BaseException:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+        if backup is not None:
+            backup.unlink()                            # the store is unchanged
+        raise
     finally:
         conn.close()
-    open_writable(path).close()
     return backup
 
 
-def _swap_in_closed(path: Path, fresh: Path, judged: int, events: int, backup: Path) -> Path:
-    """_swap_in for Windows, which refuses to rename a file any process has open, this one
-    included (workspace-0quz). So the lock cannot be held across the rename; the refusal does its
-    work instead: once the rename goes through nobody has the old store open, and no write can
-    reach it under its new name. What was written before that is found by looking at the renamed
-    file, and then it is put back."""
-    open_writable(path).close()                       # the last close folds a leftover -wal in
-    deadline = time.monotonic() + BUSY_TIMEOUT_MS / 1000
-    while True:
-        try:
-            os.rename(path, backup)
-            break
-        except PermissionError as exc:                # another cairn has it open, for a moment
-            if time.monotonic() > deadline:
-                raise StoreError(f"another program keeps {path} open, and Windows does not let an "
-                                 "open file be replaced; nothing was changed. Close it, then run "
-                                 "`cairn sync` again") from exc
-            time.sleep(0.05)
+def _place(fresh: Path, path: Path) -> None:
+    """Put `fresh` where no store is yet; one that appeared meanwhile is never replaced."""
     try:
-        for suffix in ("-wal", "-shm"):               # left by a process that died just before
-            side = Path(f"{path}{suffix}")
-            if side.exists():
-                os.replace(side, Path(f"{backup}{suffix}"))
-        conn = open_writable(backup)
-        try:
-            found = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-        finally:
-            conn.close()
-        if os.stat(backup).st_ino != judged or found != events:
-            raise StoreError("a write landed while the store was being rebuilt; run `cairn sync` again")
-        os.link(fresh, path)
+        if os.name == "nt":                            # there a rename refuses an existing target,
+            os.rename(fresh, path)                     # and a second name could not be removed
+        else:                                          # while another process has the store open
+            os.link(fresh, path)
+    except FileExistsError as exc:
+        raise StoreError("another process built the store meanwhile; run `cairn sync` again") from exc
+
+
+def _backup(path: Path) -> Path:
+    """A copy of the store, made while the caller holds its write lock. Through a second
+    connection, as in store.migrate: readers are allowed under the lock and no writer is."""
+    backup = path.with_name(f"{path.name}.before-sync-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
+    if backup.exists():
+        backup = backup.with_name(f"{backup.name}-{uuid.uuid4().hex[:8]}")
+    source, dest = open_db(path), sqlite3.connect(str(backup))
+    try:
+        source.backup(dest)
     except BaseException:
-        if not path.exists():                         # else another sync has built the store
-            os.rename(backup, path)
+        dest.close()
+        backup.unlink()
         raise
-    open_writable(path).close()
+    finally:
+        dest.close()
+        source.close()
     return backup
+
+
+def _copy_content(conn: sqlite3.Connection) -> None:
+    """Make `main` hold what the attached `fresh` holds, schema and row order included (rowid is
+    the order of the history). Dropping a table fires no trigger, so the append-only events go too."""
+    def quoted(name: str) -> str:
+        return '"' + name.replace('"', '""') + '"'
+    tables = "SELECT name, sql FROM {}.sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite~_%' ESCAPE '~'"
+    for name, _ in conn.execute(tables.format("main")).fetchall():
+        conn.execute(f"DROP TABLE main.{quoted(name)}")
+    for name, sql in conn.execute(tables.format("fresh")).fetchall():
+        conn.execute(sql)
+        columns = ", ".join(["rowid", *(quoted(r[1]) for r in conn.execute(
+            f"PRAGMA fresh.table_info({quoted(name)})"))])
+        conn.execute(f"INSERT INTO main.{quoted(name)} ({columns}) "  # noqa: S608 — names from our own schema, quoted
+                     f"SELECT {columns} FROM fresh.{quoted(name)} ORDER BY rowid")
+    for (sql,) in conn.execute("SELECT sql FROM fresh.sqlite_master WHERE type <> 'table' "
+                               "AND sql IS NOT NULL").fetchall():
+        conn.execute(sql)                              # indexes and triggers, after the rows

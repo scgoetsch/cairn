@@ -7,13 +7,14 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
-import unittest
+import sys
 from pathlib import Path
 from unittest import mock
 
 from cairn import sync as syncmod
-from cairn.store import StoreError, db_path, open_writable
+from cairn.store import StoreError, db_path, open_db, open_writable
 from cairn.writer import WriteConflict, Writer
 
 from .helpers import StoreCase
@@ -146,8 +147,7 @@ class SyncTest(SyncCase):
         self.assertEqual(code, 2)
         self.assertIn("part at event", err)
 
-    @unittest.skipIf(os.name == "nt", "Windows does not let sync replace a store a writer has open")
-    def test_a_store_replaced_while_a_write_starts_refuses_it(self):
+    def test_a_write_that_starts_during_a_sync_lands_in_the_store(self):
         """The writer has opened the store, then a pull and a sync go by (workspace-jmgr)."""
         self.started()
         self.ok(self.b, "sync")
@@ -162,12 +162,11 @@ class SyncTest(SyncCase):
                 rebuilt.append(syncmod.sync(store).rebuilt)
             return state
         with mock.patch.object(syncmod, "quick_state", then_sync):
-            code, _, err = self.cli("create", "--title", "mine", "--actor", "bob", cwd=self.b)
+            self.ok(self.b, "create", "--title", "mine", "--actor", "bob")
         self.assertEqual(rebuilt, [True])
-        self.assertNotEqual(code, 0)
-        self.assertIn("run it again", err)
-        self.ok(self.b, "create", "--title", "mine", "--actor", "bob")
-        self.assertIn("mine", self.ok(self.b, "list"))
+        listed = self.ok(self.b, "list")
+        self.assertIn("mine", listed)
+        self.assertIn("from a", listed)
 
     def test_opening_a_store_that_was_just_renamed_away_creates_nothing(self):
         path = self.workspace / "gone.db"
@@ -456,80 +455,113 @@ class ExportsInTheStoreDirectoryTest(SyncCase):
         self.assertEqual(syncmod.exports_dir(self.b / ".cairn"), self.b / ".beads")
 
 
-class SwapClosedTest(SyncCase):
-    """The swap Windows gets (workspace-0quz), run on every platform; `held` stands in for its refusal
-    to rename an open file."""
+class SwapTest(SyncCase):
+    """The new content goes into the open database in one transaction (workspace-0quz, workspace-jmgr)."""
 
     def setUp(self):
         super().setUp()
         self.started()
         self.ok(self.b, "sync")
         self.db = db_path(self.b / ".cairn")
-        self.fresh = self.db.with_name("fresh.db")
         self.w(self.a, "create", "--silent", "--title", "from a")
-        source = open_writable(db_path(self.a / ".cairn"))
-        source.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-        source.close()
-        shutil.copy(db_path(self.a / ".cairn"), self.fresh)
-        self.backup = self.db.with_name("cairn.db.before-sync-x")
-        self.judged, self.events = os.stat(self.db).st_ino, self.count(self.db)
+        self.refresh(self.a)
+        self.push(self.a, self.b)
 
-    def count(self, path):
+    def dump(self, path):
         conn = open_writable(path)
         try:
-            return conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            names = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
+            return (sorted(tuple(r) for r in conn.execute("SELECT type, name, sql FROM sqlite_master")),
+                    {n: [tuple(r) for r in conn.execute(f"SELECT rowid, * FROM {n} ORDER BY rowid")]  # noqa: S608 — table names from the store's own schema
+                     for n in names if n != "meta"})
         finally:
             conn.close()
 
-    def swap(self):
-        return syncmod._swap_in_closed(self.db, self.fresh, self.judged, self.events, self.backup)
+    def files(self):
+        return sorted(p.name for p in self.db.parent.iterdir() if p.name.startswith("cairn.db"))
 
-    def test_the_new_store_is_in_place_and_the_old_one_kept(self):
-        self.assertEqual(self.swap(), self.backup)
-        self.assertEqual(self.count(self.db), self.events + 1)
-        self.assertEqual(self.count(self.backup), self.events)
+    def test_the_content_is_the_rebuilt_one_and_the_copy_the_old_one(self):
+        old, real, seen = self.dump(self.db), syncmod._swap_in, []
+        with mock.patch.object(syncmod, "_swap_in", lambda path, fresh, *a: (
+                seen.append(self.dump(fresh)), real(path, fresh, *a))[1]):
+            backup = syncmod.sync(self.b / ".cairn").backup
+        self.assertEqual(self.dump(self.db), seen[0])
+        self.assertNotEqual(seen[0], old)
+        self.assertEqual(self.dump(backup), old)
+        conn = open_writable(self.db)
+        self.addCleanup(conn.close)
+        for sql in ("DELETE FROM events", "UPDATE events SET actor = 'x'"):
+            with self.assertRaisesRegex(sqlite3.DatabaseError, "append-only"):
+                conn.execute(sql)
+        self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+        self.assertEqual(conn.execute("PRAGMA foreign_key_check").fetchall(), [])
 
-    def test_a_write_that_lands_first_is_kept_and_the_swap_refused(self):
-        real = os.rename
-        def late(src, dst):
-            if Path(src) == self.db:                  # the last moment before the rename
-                self.w(self.b, "create", "--silent", "--title", "late")
-            real(src, dst)
-        with mock.patch.object(syncmod.os, "rename", late), self.assertRaisesRegex(StoreError, "a write landed"):
-            self.swap()
-        self.assertIn("late", self.ok(self.b, "list"))
-        self.assertFalse(self.backup.exists())
+    def test_a_program_that_has_the_store_open_does_not_stop_it(self):
+        reader = open_db(self.db)
+        self.addCleanup(reader.close)
+        reader.execute("BEGIN")
+        count = "SELECT COUNT(*) FROM events"
+        before = reader.execute(count).fetchone()[0]
+        self.ok(self.b, "sync")
+        self.assertEqual(reader.execute(count).fetchone()[0], before)      # its own view, to its end
+        reader.execute("COMMIT")
+        self.assertEqual(reader.execute(count).fetchone()[0], before + 1)
 
-    def test_a_store_held_open_for_a_moment_is_waited_for(self):
-        real, held = os.rename, [2]
-        def rename(src, dst):
-            if held[0]:
-                held[0] -= 1
-                raise PermissionError(13, "in use")
-            real(src, dst)
-        with mock.patch.object(syncmod.os, "rename", rename):
-            self.swap()
-        self.assertEqual(self.count(self.db), self.events + 1)
+    def test_a_failure_part_way_leaves_the_store_and_no_copy(self):
+        old = self.dump(self.db)
+        real = syncmod._copy_content
+        def fails(conn):
+            real(conn)
+            raise KeyboardInterrupt
+        with mock.patch.object(syncmod, "_copy_content", fails), self.assertRaises(KeyboardInterrupt):
+            syncmod.sync(self.b / ".cairn")
+        self.assertEqual(self.dump(self.db), old)
+        self.assertEqual([n for n in self.files() if "sync" in n], [])
 
-    def test_a_store_that_stays_open_is_left_alone(self):
-        with mock.patch.object(syncmod.os, "rename", side_effect=PermissionError(13, "in use")), \
-                mock.patch.object(syncmod, "BUSY_TIMEOUT_MS", 0), \
-                self.assertRaisesRegex(StoreError, "keeps .* open"):
-            self.swap()
-        self.assertEqual(self.count(self.db), self.events)
+    def test_a_process_killed_part_way_leaves_the_store(self):
+        old = self.dump(self.db)
+        code = ("import os,sys; from pathlib import Path; from cairn import sync as s; real=s._copy_content\n"
+                "def die(conn): real(conn); os._exit(9)\n"
+                "s._copy_content=die; s.sync(Path(sys.argv[1]))")
+        root = Path(syncmod.__file__).resolve().parents[1]
+        done = subprocess.run([sys.executable, "-c", code, str(self.b / ".cairn")], cwd=root, check=False)
+        self.assertEqual(done.returncode, 9)
+        self.assertEqual(self.dump(self.db), old)
+        self.ok(self.b, "sync")
+        self.assertIn("from a", self.ok(self.b, "list"))
 
-    def test_a_failure_after_the_rename_puts_the_store_back(self):
-        with mock.patch.object(syncmod.os, "link", side_effect=OSError("no links here")), \
-                self.assertRaisesRegex(OSError, "no links"):
-            self.swap()
-        self.assertEqual(self.count(self.db), self.events)
-        self.assertFalse(self.backup.exists())
+    def test_a_second_sync_that_comes_later_is_told_to_run_again(self):
+        real, inner = syncmod._swap_in, []
+        def late(*args):
+            if not inner:
+                inner.append(1)
+                self.assertTrue(syncmod.sync(self.b / ".cairn").rebuilt)
+            return real(*args)
+        with mock.patch.object(syncmod, "_swap_in", late), self.assertRaisesRegex(StoreError, "again"):
+            syncmod.sync(self.b / ".cairn")
+        self.assertIn("Nothing to do", self.ok(self.b, "sync"))
+        self.assertIn("from a", self.ok(self.b, "list"))
 
     def test_a_store_built_meanwhile_is_not_replaced(self):
-        def link(src, dst):
-            shutil.copy(self.fresh, self.db)
-            raise FileExistsError(17, "exists")
-        with mock.patch.object(syncmod.os, "link", link), self.assertRaises(FileExistsError):
-            self.swap()
-        self.assertEqual(self.count(self.db), self.events + 1)
-        self.assertEqual(self.count(self.backup), self.events)
+        self.db.unlink()
+        def late(path, *args):
+            shutil.copy(db_path(self.a / ".cairn"), path)
+            return syncmod._place(args[0], path)
+        with mock.patch.object(syncmod, "_swap_in", late), self.assertRaisesRegex(StoreError, "meanwhile"):
+            syncmod.sync(self.b / ".cairn")
+        self.assertIn("from a", self.ok(self.b, "list"))
+
+    def test_a_snapshot_is_one_view_of_the_store(self):
+        from cairn import queries
+        conn = open_db(self.db)
+        self.addCleanup(conn.close)
+        real = queries.scope_around
+        def then_sync(*args):
+            got = real(*args)
+            self.assertTrue(syncmod.sync(self.b / ".cairn").rebuilt)
+            return got
+        ids = [r[0] for r in conn.execute("SELECT id FROM issues")]
+        with mock.patch.object(queries, "scope_around", then_sync):
+            snap = queries.Snapshot(conn, around=ids)
+        self.assertEqual(sorted(snap.issues), sorted(ids))
+        self.assertFalse(conn.in_transaction)

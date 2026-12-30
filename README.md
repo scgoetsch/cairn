@@ -305,8 +305,7 @@ clone's database up to them. It compares the store's event history with the trac
 a later export of one store is a string prefix of the new one, so the two are **equal**, the
 store is **ahead** (writes not exported yet: the export refresh writes them), the store is
 **behind** (a pull brought another clone's work: `sync` rebuilds the database from the four files,
-which hold everything it has, and keeps the old one as `cairn.db.before-sync-<time>`; on native
-Windows since 0.13.1, and there it waits up to 5 seconds for other programs to close the store), or they
+which hold everything it has, and keeps a copy of the old one as `cairn.db.before-sync-<time>`), or they
 **diverged** (both clones wrote: refused, and `sync` says where the histories part; `cairn
 merge` joins their files, below). After a merge each clone finds every line of its own history in
 the joined file, and is **behind**. While git has a merge, rebase or cherry-pick under way that has
@@ -322,8 +321,10 @@ While the store is behind or diverged every write is refused (exit 2) with the c
 so nobody claims work another clone already closed; reads still work and warn on stderr. `sync
 --status` says which state it is (exit 1 behind, 2 diverged). The check that runs on every verb
 compares one line, where the two histories meet; `sync` compares them whole before it changes
-anything, under the store's write lock, and a write that was waiting for that lock refuses
-instead of landing in the replaced file. What the four files have no field for, a rebuild takes
+anything. The new content goes into the same database file in one transaction (since 0.13.1; it
+used to be a new file under the old name, which native Windows refuses while the store is open): a
+write that lands before it stops the sync, one that waited for it lands on the new content, and a
+crash leaves the old. What the four files have no field for, a rebuild takes
 from the memory events (since 0.7.0): memory tombstones from `memory_deleted`, so `check` names
 the deletion time of a forgotten key after a `sync`, and each memory's `created_at` (the
 `memory_set` that started its current life) and `updated_at` (its last `memory_set` that changed

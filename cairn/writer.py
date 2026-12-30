@@ -161,8 +161,8 @@ class Writer:
         self.prefix = get_meta(conn, "prefix") or ""
         self.issue_prefixes = [self.prefix, *issue_prefixes]
         self.clock = clock
-        # `cairn sync` replaces the file under its write lock; a write that waited for that
-        # lock holds the old file and must not land there. `db_inode` is the file's inode from
+        # A file that was replaced under an open connection (`cairn sync` did that before 0.13.1, and
+        # another version may be running) is the old store: a write must not land there. `db_inode` is the file's inode from
         # BEFORE `conn` was opened: read here, it can already be the new file's (workspace-jmgr).
         self.db_file = db_file
         self.db_inode = db_inode
