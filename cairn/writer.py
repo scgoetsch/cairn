@@ -152,7 +152,7 @@ def uuid7() -> str:
 class Writer:
     def __init__(self, conn: sqlite3.Connection, *, actor: str, owner: Optional[str] = None,
                  issue_prefixes: Sequence[str] = (), clock=now_iso,
-                 db_file: Optional[Path] = None) -> None:
+                 db_file: Optional[Path] = None, db_inode: Optional[int] = None) -> None:
         if not actor:
             raise WriteRefused("no actor (set BEADS_ACTOR or pass --actor)")
         self.conn = conn
@@ -162,9 +162,12 @@ class Writer:
         self.issue_prefixes = [self.prefix, *issue_prefixes]
         self.clock = clock
         # `cairn sync` replaces the file under its write lock; a write that waited for that
-        # lock holds the old file and must not land there.
+        # lock holds the old file and must not land there. `db_inode` is the file's inode from
+        # BEFORE `conn` was opened: read here, it can already be the new file's (workspace-jmgr).
         self.db_file = db_file
-        self.db_inode = os.stat(db_file).st_ino if db_file is not None else None
+        self.db_inode = db_inode
+        if db_file is not None and db_inode is None:
+            raise ValueError("db_file needs the db_inode it had before it was opened")
 
     # -- plumbing -----------------------------------------------------------
 

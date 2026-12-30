@@ -281,7 +281,14 @@ def open_writable(path: Path) -> sqlite3.Connection:
     instead of failing. Autocommit mode: the caller opens BEGIN IMMEDIATE."""
     if not path.is_file():
         raise StoreError(f"no store database at {path} — run `cairn init` to create one")
-    conn = sqlite3.connect(str(path), isolation_level=None, timeout=BUSY_TIMEOUT_MS / 1000)
+    # mode=rw: a plain connect would create an empty database here when `cairn sync` has just
+    # renamed the old store away, and keep the new one from its place (workspace-jmgr).
+    try:
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, isolation_level=None,
+                               timeout=BUSY_TIMEOUT_MS / 1000)
+    except sqlite3.OperationalError as exc:
+        raise StoreError(f"cannot open {path}: {exc}; if `cairn sync` is replacing it, "
+                         "run this again") from exc
     conn.row_factory = sqlite3.Row
     try:
         conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")

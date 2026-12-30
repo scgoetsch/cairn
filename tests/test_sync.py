@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import subprocess
+import unittest
 from pathlib import Path
 from unittest import mock
 
@@ -145,11 +146,42 @@ class SyncTest(SyncCase):
         self.assertEqual(code, 2)
         self.assertIn("part at event", err)
 
+    @unittest.skipIf(os.name == "nt", "Windows does not let sync replace a store a writer has open")
+    def test_a_store_replaced_while_a_write_starts_refuses_it(self):
+        """The writer has opened the store, then a pull and a sync go by (workspace-jmgr)."""
+        self.started()
+        self.ok(self.b, "sync")
+        self.w(self.a, "create", "--silent", "--title", "from a")
+        self.refresh(self.a)
+        real, rebuilt = syncmod.quick_state, []
+
+        def then_sync(conn, store):
+            state = real(conn, store)
+            if not rebuilt:
+                self.push(self.a, self.b)
+                rebuilt.append(syncmod.sync(store).rebuilt)
+            return state
+        with mock.patch.object(syncmod, "quick_state", then_sync):
+            code, _, err = self.cli("create", "--title", "mine", "--actor", "bob", cwd=self.b)
+        self.assertEqual(rebuilt, [True])
+        self.assertNotEqual(code, 0)
+        self.assertIn("run it again", err)
+        self.ok(self.b, "create", "--title", "mine", "--actor", "bob")
+        self.assertIn("mine", self.ok(self.b, "list"))
+
+    def test_opening_a_store_that_was_just_renamed_away_creates_nothing(self):
+        path = self.workspace / "gone.db"
+        with mock.patch.object(Path, "is_file", return_value=True), \
+                self.assertRaisesRegex(StoreError, "run this again"):
+            open_writable(path)
+        self.assertFalse(os.path.exists(path))
+
     def test_a_write_that_waited_on_the_replaced_file_is_refused(self):
         self.started()
         self.ok(self.b, "sync")
         path = db_path(self.b / ".cairn")
-        writer = Writer(open_writable(path), actor="bob", db_file=path)
+        inode = os.stat(path).st_ino
+        writer = Writer(open_writable(path), actor="bob", db_file=path, db_inode=inode)
         self.addCleanup(writer.conn.close)
         os.replace(path, path.with_name("moved.db"))
         shutil.copyfile(path.with_name("moved.db"), path)

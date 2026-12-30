@@ -847,7 +847,9 @@ def resolve_actor(args, start: Path, *, claim: bool = False) -> str:
 
 def open_writer(args, start: Path, *, claim: bool = False) -> Writer:
     store = store_dir_or_fail(start)
-    conn = open_writable(db_path(store))
+    path = db_path(store)
+    inode = os.stat(path).st_ino if path.is_file() else 0    # before the open: see Writer.__init__
+    conn = open_writable(path)
     _OPEN.append(conn)
     state = syncmod.quick_state(conn, store)
     if state in (syncmod.BEHIND, syncmod.DIVERGED):
@@ -856,7 +858,7 @@ def open_writer(args, start: Path, *, claim: bool = False) -> Writer:
                 *(p.strip() for p in os.environ.get(ENV_PREFIXES, "").split(",") if p.strip())]
     return Writer(conn, actor=resolve_actor(args, start, claim=claim),
                   owner=git_config("user.email", start), issue_prefixes=prefixes,
-                  db_file=db_path(store))
+                  db_file=path, db_inode=inode)
 
 
 def report_issues(args, writer: Writer, ids: Sequence[str], verb: str, extra: str = "",
