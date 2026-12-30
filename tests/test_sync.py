@@ -4,6 +4,7 @@ the files. Two real stores in temp directories; "git" is a copy of the four file
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import shutil
@@ -473,7 +474,7 @@ class SwapTest(SyncCase):
             names = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")]
             return (sorted(tuple(r) for r in conn.execute("SELECT type, name, sql FROM sqlite_master")),
                     {n: [tuple(r) for r in conn.execute(f"SELECT rowid, * FROM {n} ORDER BY rowid")]  # noqa: S608 — table names from the store's own schema
-                     for n in names if n != "meta"})
+                     for n in names})
         finally:
             conn.close()
 
@@ -499,12 +500,11 @@ class SwapTest(SyncCase):
     def test_a_program_that_has_the_store_open_does_not_stop_it(self):
         reader = open_db(self.db)
         self.addCleanup(reader.close)
-        reader.execute("BEGIN")
         count = "SELECT COUNT(*) FROM events"
         before = reader.execute(count).fetchone()[0]
         self.ok(self.b, "sync")
         self.assertEqual(reader.execute(count).fetchone()[0], before)      # its own view, to its end
-        reader.execute("COMMIT")
+        reader.commit()
         self.assertEqual(reader.execute(count).fetchone()[0], before + 1)
 
     def test_a_failure_part_way_leaves_the_store_and_no_copy(self):
@@ -544,9 +544,10 @@ class SwapTest(SyncCase):
 
     def test_a_store_built_meanwhile_is_not_replaced(self):
         self.db.unlink()
+        real = syncmod._swap_in
         def late(path, *args):
             shutil.copy(db_path(self.a / ".cairn"), path)
-            return syncmod._place(args[0], path)
+            return real(path, *args)
         with mock.patch.object(syncmod, "_swap_in", late), self.assertRaisesRegex(StoreError, "meanwhile"):
             syncmod.sync(self.b / ".cairn")
         self.assertIn("from a", self.ok(self.b, "list"))
@@ -555,6 +556,7 @@ class SwapTest(SyncCase):
         from cairn import queries
         conn = open_db(self.db)
         self.addCleanup(conn.close)
+        conn.commit()                                 # out of open_db's own view: Snapshot makes one
         real = queries.scope_around
         def then_sync(*args):
             got = real(*args)
@@ -565,3 +567,54 @@ class SwapTest(SyncCase):
             snap = queries.Snapshot(conn, around=ids)
         self.assertEqual(sorted(snap.issues), sorted(ids))
         self.assertFalse(conn.in_transaction)
+
+    def test_an_export_during_a_sync_is_all_old(self):
+        from cairn import queries
+        self.w(self.a, "remember", "--key", "new", "from a too")
+        self.refresh(self.a)
+        self.push(self.a, self.b)
+        old, real, synced = self.ok(self.b, "export", "--all"), queries.Snapshot, []
+        def then_sync(*args, **kwargs):
+            snap = real(*args, **kwargs)
+            if not synced:
+                synced.append(1)
+                self.assertTrue(syncmod.sync(self.b / ".cairn").rebuilt)
+            return snap
+        with mock.patch.object(queries, "Snapshot", then_sync):
+            self.assertEqual(self.ok(self.b, "export", "--all"), old)
+        self.assertEqual(synced, [1])
+        self.assertIn("from a too", self.ok(self.b, "export", "--all"))
+
+    def test_no_store_is_placed_where_one_was_just_moved_away(self):
+        real, moved = syncmod._swap_in, self.db.with_name("moved.db")
+        def late(path, *args):
+            os.rename(path, moved)
+            return real(path, *args)
+        with mock.patch.object(syncmod, "_swap_in", late), self.assertRaises(StoreError):
+            syncmod.sync(self.b / ".cairn")
+        self.assertFalse(self.db.exists())
+
+    def test_a_sync_since_is_seen_when_the_number_of_events_is_the_same(self):
+        self.ok(self.b, "sync")
+        fresh = self.db.with_name("fresh.db")
+        with contextlib.closing(open_db(self.db)) as conn:
+            judged = syncmod._judged(conn, self.db)
+        os.rename(syncmod._backup(self.db), fresh)
+        self.assertIsNotNone(syncmod._swap_in(self.db, fresh, judged))
+        before = self.files()
+        with self.assertRaisesRegex(StoreError, "a write landed"):
+            syncmod._swap_in(self.db, fresh, judged)
+        self.assertEqual(self.files(), before)        # and no copy is left of the refused one
+
+    def test_the_remembered_comparison_does_not_outlive_a_sync(self):
+        self.ok(self.b, "sync")
+        self.ok(self.b, "list")
+        path = syncmod.exports_dir(self.b / ".cairn") / syncmod.EVENTS
+        with contextlib.closing(open_db(self.db)) as conn:
+            self.assertIsNotNone(syncmod._hit(conn, self.b / ".cairn", path))
+            judged = syncmod._judged(conn, self.db)
+        fresh = self.db.with_name("fresh.db")
+        os.rename(syncmod._backup(self.db), fresh)
+        syncmod._swap_in(self.db, fresh, judged)
+        with contextlib.closing(open_db(self.db)) as conn:
+            self.assertIsNone(syncmod._hit(conn, self.b / ".cairn", path))

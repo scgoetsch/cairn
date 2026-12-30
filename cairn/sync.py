@@ -24,6 +24,7 @@ events are the cursor.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -37,7 +38,8 @@ from typing import List, Optional, Tuple
 
 from .importer import build_writable
 from .queries import event_object, events_lines, go_json
-from .store import DB_FILENAME, StoreError, db_path, get_meta, load_config, open_db, open_writable
+from .store import (DB_FILENAME, StoreError, db_path, get_meta, load_config, open_db, open_writable,
+                    place)
 
 EXPORTS_DIRNAME = ".beads"            # where they lived before 0.7.0 (bd's directory)
 ISSUES, MEMORIES, ALLOCATOR, EVENTS = "issues.jsonl", "memories.jsonl", "allocator.json", "events.jsonl"
@@ -208,8 +210,10 @@ def merge_holds_nothing_new(conn: sqlite3.Connection, store_dir: Path) -> bool:
     return True
 
 
+Judged = Tuple[int, int, int]                  # inode, schema version, number of events
 STAMP_FILENAME = "events-sync-stamp.json"   # in .cairn/, which git ignores
-STAMP_FIELDS = ("file_dev", "file_ino", "file_size", "file_mtime_ns", "db_dev", "db_ino", "lines")
+STAMP_FIELDS = ("file_dev", "file_ino", "file_size", "file_mtime_ns", "db_dev", "db_ino", "db_schema",
+                "lines")
 
 
 def _first_line(f) -> str:
@@ -251,6 +255,18 @@ def _read_stamp(store_dir: Path) -> Optional[dict]:
     return stamp
 
 
+def schema_version(conn: sqlite3.Connection) -> int:
+    """SQLite's own counter of schema changes. The tables are made anew by each `cairn sync`, so it
+    tells a rewritten database from the one before, which inode and event count may not."""
+    return conn.execute("PRAGMA main.schema_version").fetchone()[0]
+
+
+def _judged(conn: sqlite3.Connection, path: Path) -> Judged:
+    """What tells this store from another one, from itself after a write, and after a sync."""
+    return (os.stat(path).st_ino, schema_version(conn),
+            conn.execute("SELECT COUNT(*) FROM main.events").fetchone()[0])
+
+
 def _file_stamp(st: os.stat_result) -> Tuple[int, int, int, int]:
     return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
 
@@ -265,8 +281,8 @@ def _hit(conn: sqlite3.Connection, store_dir: Path, path: Path) -> Optional[str]
         db = os.stat(db_path(store_dir))
     except OSError:
         return None
-    if (db.st_dev, db.st_ino) != (stamp["db_dev"], stamp["db_ino"]):
-        return None
+    if (db.st_dev, db.st_ino, schema_version(conn)) != tuple(stamp[k] for k in STAMP_FIELDS[4:7]):
+        return None                                   # another file, or rewritten by a sync
     with open(path, "rb") as f:
         before = os.fstat(f.fileno())
         if _file_stamp(before) != tuple(stamp[k] for k in STAMP_FIELDS[:4]):
@@ -291,7 +307,7 @@ def _hit(conn: sqlite3.Connection, store_dir: Path, path: Path) -> Optional[str]
     return EQUAL if count == lines else AHEAD
 
 
-def _write_stamp(store_dir: Path, path: Path, before: os.stat_result) -> None:
+def _write_stamp(conn: sqlite3.Connection, store_dir: Path, path: Path, before: os.stat_result) -> None:
     """Record that the file at stamp `before` is a prefix of this database. Only when the file
     did not change while it was compared; a failed write leaves "compare every verb"."""
     try:
@@ -301,7 +317,8 @@ def _write_stamp(store_dir: Path, path: Path, before: os.stat_result) -> None:
             return
         db = os.stat(db_path(store_dir))
         stamp = dict(zip(STAMP_FIELDS[:4], _file_stamp(after)))
-        stamp.update(v=1, db_dev=db.st_dev, db_ino=db.st_ino, lines=len(lines),
+        stamp.update(v=1, db_dev=db.st_dev, db_ino=db.st_ino, db_schema=schema_version(conn),
+                     lines=len(lines),
                      first=lines[0], last=lines[-1])
     except OSError:
         return
@@ -333,7 +350,7 @@ def quick_state(conn: sqlite3.Connection, store_dir: Path) -> str:
     before = os.stat(path)
     state = full_state(conn, store_dir)[0]
     if state in (EQUAL, AHEAD) and not merging(store_dir):
-        _write_stamp(store_dir, path, before)
+        _write_stamp(conn, store_dir, path, before)
     return state
 
 
@@ -449,10 +466,9 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
                          "join the two clones' stores (not a regeneration of the files from this store)")
     path = db_path(store_dir)
     if path.is_file():
-        judged = os.stat(path).st_ino
         conn = open_db(path)
         try:
-            count = conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+            judged: Optional[Judged] = _judged(conn, path)
             state, detail = full_state(conn, store_dir)
         finally:
             conn.close()
@@ -461,7 +477,7 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
         if state != BEHIND:
             return SyncResult(state, detail)
     else:
-        state, detail, judged, count = BEHIND, "no store database here yet (a fresh clone)", 0, 0
+        state, detail, judged = BEHIND, "no store database here yet (a fresh clone)", None
     if uncommitted_merge(store_dir):
         raise StoreError(stale_message(BEHIND, store_dir))
     # A store moved from bd without an interactions log has no history until its first cairn
@@ -482,7 +498,7 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
                        hot_path=hot_path if hot_path and hot_path.is_file() else None,
                        extra_prefixes=load_config(store_dir).get("issue_prefixes", []))
         try:
-            backup = _swap_in(path, fresh, judged, count)
+            backup = _swap_in(path, fresh, judged)
         finally:
             for leftover in (fresh, Path(f"{fresh}-wal"), Path(f"{fresh}-shm")):
                 if leftover.exists():
@@ -490,69 +506,61 @@ def sync(store_dir: Path, *, hot_path: Optional[Path] = None) -> SyncResult:
     return SyncResult(state, detail, rebuilt=True, backup=backup, warnings=tuple(report.warnings))
 
 
-def _swap_in(path: Path, fresh: Path, judged: int, events: int) -> Optional[Path]:
+def _swap_in(path: Path, fresh: Path, judged: Optional[Judged]) -> Optional[Path]:
     """Give the store at `path` the content of `fresh`, in one transaction of its own database; a
-    copy of what it held is kept beside it. `judged` and `events` are the inode and the number of
-    events of the store that was found behind: another one, or one written to since, is refused.
+    copy of what it held is kept beside it. `judged` is the store that was found behind, None when
+    there was none: another one, or one written or synced since, is refused.
 
     The file itself is never moved. Renaming it, as this did before 0.13.1, needs every program to
     have closed it on Windows, and left a moment without a store in which another process could
     make an empty one, take the repo for a fresh clone, or write to the old file (workspace-0quz,
     workspace-jmgr). Now a reader sees the old content or the new, a write that waited for the lock
     lands on the new, and a crash leaves the old."""
-    if not path.exists():
-        _place(fresh, path)
+    if judged is None:
+        try:
+            place(fresh, path)
+        except FileExistsError as exc:
+            raise StoreError("another process built the store meanwhile; run `cairn sync` again") from exc
         return None
     conn = open_writable(path)
     backup = None
     try:
+        backup = _backup(path)                         # before the lock: writers wait 5 s at most
         conn.execute("PRAGMA foreign_keys = OFF")      # cannot change inside a transaction
         conn.execute("ATTACH DATABASE ? AS fresh", (str(fresh),))
         conn.execute("BEGIN IMMEDIATE")
-        if (os.stat(path).st_ino != judged
-                or conn.execute("SELECT COUNT(*) FROM main.events").fetchone()[0] != events):
+        if _judged(conn, path) != judged:              # so the copy, too, is of what was judged
             raise StoreError("a write landed while the store was being rebuilt; run `cairn sync` again")
-        backup = _backup(path)
         _copy_content(conn)
         conn.execute("COMMIT")
     except BaseException:
         if conn.in_transaction:
             conn.execute("ROLLBACK")
         if backup is not None:
-            backup.unlink()                            # the store is unchanged
+            with contextlib.suppress(OSError):         # the store is unchanged
+                backup.unlink()
         raise
     finally:
         conn.close()
     return backup
 
 
-def _place(fresh: Path, path: Path) -> None:
-    """Put `fresh` where no store is yet; one that appeared meanwhile is never replaced."""
-    try:
-        if os.name == "nt":                            # there a rename refuses an existing target,
-            os.rename(fresh, path)                     # and a second name could not be removed
-        else:                                          # while another process has the store open
-            os.link(fresh, path)
-    except FileExistsError as exc:
-        raise StoreError("another process built the store meanwhile; run `cairn sync` again") from exc
-
-
 def _backup(path: Path) -> Path:
-    """A copy of the store, made while the caller holds its write lock. Through a second
-    connection, as in store.migrate: readers are allowed under the lock and no writer is."""
-    backup = path.with_name(f"{path.name}.before-sync-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
-    if backup.exists():
-        backup = backup.with_name(f"{backup.name}-{uuid.uuid4().hex[:8]}")
-    source, dest = open_db(path), sqlite3.connect(str(backup))
+    """A copy of the store as it is now, its -wal included, that no other sync writes to."""
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    backup = path.with_name(f"{path.name}.before-sync-{stamp}")
     try:
-        source.backup(dest)
+        backup.open("x").close()                       # claims the name
+    except FileExistsError:
+        backup = backup.with_name(f"{backup.name}-{uuid.uuid4().hex[:8]}")
+    try:
+        with contextlib.closing(open_db(path)) as source, contextlib.closing(sqlite3.connect(str(backup))) as dest:
+            source.commit()                            # backup() starts its own read
+            source.backup(dest)
     except BaseException:
-        dest.close()
-        backup.unlink()
+        with contextlib.suppress(OSError):
+            backup.unlink()
         raise
-    finally:
-        dest.close()
-        source.close()
     return backup
 
 

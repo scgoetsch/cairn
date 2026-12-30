@@ -320,7 +320,7 @@ prefix of the issue ids). Unmerged export files in git are never rebuilt from.
 While the store is behind or diverged every write is refused (exit 2) with the command to run,
 so nobody claims work another clone already closed; reads still work and warn on stderr. `sync
 --status` says which state it is (exit 1 behind, 2 diverged). The check that runs on every verb
-compares one line, where the two histories meet; `sync` compares them whole before it changes
+compares them whole once, and remembers the result until a file or the store changes; `sync` compares them whole before it changes
 anything. The new content goes into the same database file in one transaction (since 0.13.1; it
 used to be a new file under the old name, which native Windows refuses while the store is open): a
 write that lands before it stops the sync, one that waited for it lands on the new content, and a

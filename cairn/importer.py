@@ -7,7 +7,7 @@ Inputs, all plain files:
   - optionally a hot list (one memory key per line).
 
 The build is all-or-nothing: the database is written to a temporary file and
-renamed over the target only when every row went in. A failed import leaves the
+given the target's name only when every row went in. A failed import leaves the
 previous database untouched.
 
 Malformed input is an error that names the file and line. Two softer outcomes
@@ -33,7 +33,7 @@ from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Set, 
 
 from . import links, timeutil
 from .queries import DEP_ORDERS, EXPORT_KEY_ORDER, export_lines
-from .store import STATUSES, StoreError, create_db, open_writable
+from .store import STATUSES, StoreError, create_db, open_writable, place
 
 ISSUE_COLUMNS = (
     "id", "title", "description", "design", "acceptance_criteria", "notes",
@@ -699,7 +699,7 @@ def build_writable(target: Path, export_path: Path, prefix: str, *,
         conn.close()
         conn = None
         try:
-            os.link(temp, target)    # atomic, and fails rather than replace a store
+            place(temp, target)      # atomic, and fails rather than replace a store
         except FileExistsError as exc:
             raise StoreError(f"{target} already exists") from exc
         open_writable(target).close()  # WAL on, and the result opens as a writable store

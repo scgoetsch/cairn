@@ -234,7 +234,9 @@ def create_db(path: Path) -> sqlite3.Connection:
 
 
 def open_db(path: Path) -> sqlite3.Connection:
-    """Open an existing store read-only. Read verbs never write."""
+    """Open an existing store read-only, on one view of it: everything read through the connection
+    is the store as it was at the first read, whatever is written meanwhile (`cairn sync` rewrites
+    every row). Read verbs never write."""
     if not path.is_file():
         for exports in (path.parent, path.parent.parent / ".beads"):
             if (exports / "allocator.json").is_file() or (exports / "events.jsonl").is_file():
@@ -248,6 +250,7 @@ def open_db(path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     try:
+        conn.execute("BEGIN")
         row = conn.execute(
             "SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
     except sqlite3.DatabaseError as exc:
@@ -255,6 +258,8 @@ def open_db(path: Path) -> sqlite3.Connection:
         raise StoreError(f"{path} is not a cairn store: {exc}") from exc
     try:
         check_version(path, None if row is None else row["value"])
+        if get_meta(conn, "writable") != "1":
+            conn.commit()      # a shadow is replaced as a file, and without WAL a view blocks writers
     except StoreError:
         conn.close()
         raise
@@ -273,6 +278,16 @@ def init_store(path: Path, prefix: str) -> sqlite3.Connection:
     conn.commit()
     conn.close()
     return open_writable(path)
+
+
+def place(fresh: Path, path: Path) -> None:
+    """Give the finished database `fresh` the name `path`, atomically; FileExistsError when that is
+    taken. On Windows by rename, which refuses there, and because a second name could not be removed
+    while another process has the store open."""
+    if os.name == "nt":
+        os.rename(fresh, path)
+    else:
+        os.link(fresh, path)
 
 
 def open_writable(path: Path) -> sqlite3.Connection:

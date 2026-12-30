@@ -251,7 +251,7 @@ class Snapshot:
         try:
             self._load(conn, around)
         finally:
-            if own:
+            if own and conn.in_transaction:
                 conn.execute("COMMIT")
 
     def _load(self, conn: sqlite3.Connection, around: Optional[Iterable[str]]) -> None:
