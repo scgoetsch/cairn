@@ -50,4 +50,5 @@ jobs:
         run: |
           git config --global user.email ci@example.invalid
           git config --global user.name ci
+          python -m pip install -q git-filter-repo       # tests/test_removal.py; not cairn itself
           python -X utf8=0 dev/run-tests.py

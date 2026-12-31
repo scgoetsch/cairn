@@ -421,6 +421,101 @@ The session hooks never merge. `dev/merge-fuzz.py` runs random writes on two clo
 through real pulls, aborts and several rounds, and compares each joined store with a prediction made
 from the snapshots alone.
 
+### Taking text out for good
+
+`forget`, an overwrite and `delete` take text out of the store's current state, not out of its history:
+the event that records the change carries the old text (`old_value`, or the whole deleted issue), and
+`events.jsonl` is tracked in git. A password or somebody's private data written by mistake has to be
+taken out of the four files, of every commit that has them, and of every database built from them.
+There is no verb for it. The steps below do it with
+[git-filter-repo](https://github.com/newren/git-filter-repo) (`pip install git-filter-repo`), and
+`tests/test_removal.py` runs them as they stand here.
+
+**First, change the password or key.** If the text was ever pushed, somebody may have it, and nothing
+below takes it back from them.
+
+What the rewrite costs: every commit from the first one that held the text on gets a new hash, so
+hashes quoted in issues or elsewhere stop resolving, and every clone has to do step 4. Stop all work on
+the repository, and have each clone export its store, commit and push, until all are level; anything
+not pushed is not cleaned.
+
+**1. The text, in both spellings.** In an empty directory outside any repository, put the text in
+`secret.txt` with an editor (not `echo`, which leaves it in the shell's history): one line, and
+distinctive, because it is replaced wherever it occurs in any file. The store files are JSON, where
+`"`, `\`, `<`, `>`, `&` and a tab are written differently, so `words` gets that spelling too. For a text
+of several lines, use one line of it at a time.
+
+<!-- removal: words -->
+```bash
+python3 - > words <<'EOF'
+import json, pathlib
+text = pathlib.Path("secret.txt").read_text(encoding="utf-8").strip("\r\n")
+assert text.strip() and "\n" not in text, "secret.txt: one line, not empty"
+stored = json.dumps(text, ensure_ascii=False)[1:-1]
+for char in "<>&\u2028\u2029":
+    stored = stored.replace(char, "\\u%04x" % ord(char))
+for spelling in dict.fromkeys((stored, text)):
+    print(f"literal:{spelling}==>[removed]")
+EOF
+```
+
+**2. Rewrite a fresh clone** (`$remote` is the repository's URL), not a checkout in use: filter-repo
+resets the tree, uncommitted work included.
+
+<!-- removal: rewrite -->
+```bash
+git clone "$remote" clean
+git -C clean filter-repo --sensitive-data-removal --replace-text ../words --replace-message ../words
+```
+
+Look at it before the next step (`git -C clean log -p -S'[removed]'`): this is the last moment at which
+nothing has changed for anyone.
+
+**3. Replace the remote's history.** This cannot be undone. A protected branch refuses it until the
+protection is lifted. GitHub also refuses the `refs/pull/` refs; those, and its cached pages of old
+commits, only its support can remove, and a fork keeps what it has.
+
+<!-- removal: push -->
+```bash
+git -C clean push --force --mirror origin
+```
+
+**4. In every checkout**, on each branch it has (delete the ones no longer needed: a branch left on the
+old history keeps the text, and pushing it brings the text back; so does a stash):
+
+<!-- removal: checkout -->
+```bash
+git fetch --prune --tags --force origin
+git reset --keep '@{u}'
+rm -f .cairn/cairn.db* .cairn/events-sync-stamp.json
+cairn sync && cairn check
+git reflog expire --expire=now --all && git gc --quiet --prune=now
+```
+
+`reset --keep` leaves uncommitted changes in place, and stops when it cannot. Between it and the `rm` the
+store is "diverged" and refuses writes, so nothing can export the text again. The `rm` takes the copies
+that `sync` and `migrate` keep beside the database too. Never answer that "diverged" with an export from the old
+database: that writes the text back.
+
+**5. Check**, in each checkout, with the path of `words` in `$words`. It prints nothing when the text is gone:
+
+<!-- removal: check -->
+```bash
+sed 's/^literal://; s/==>\[removed\]$//' "$words" | while IFS= read -r spelling; do
+  git log --all --oneline -S"$spelling"
+  git log --all --oneline -F --grep="$spelling"
+  grep -rlaF --exclude-dir=.git -e "$spelling" .
+done
+```
+
+Then delete the working directory of step 1. Backups of the database made elsewhere, and transcripts of agents that
+saw the text, are not covered. The hash of a removed memory body stays in its events, so somebody who can guess the
+whole body can confirm the guess; a `verify` of a memory that held the text no longer counts.
+
+**Committed but never pushed**: in step 2 clone the checkout itself (`git clone --no-local`), leave out step 3, and in step 4
+replace the first two lines with `git fetch PATH-TO-clean BRANCH && git reset --keep FETCH_HEAD`. Only the
+commits that held the text, and those after them, change. **Not even committed**: export and commit first, then the same.
+
 `migrate` applies the numbered steps in `store.MIGRATIONS`. It holds the write
 lock, writes `cairn.db.v<N>.bak` first, runs every step in one transaction,
 checks foreign keys before committing, and removes the backup again if a step
@@ -769,6 +864,8 @@ done, 1 arguably stale, 1 a provenance reference that stays true.
 
 ## Known limits
 
+- `forget`, an overwrite and `delete` keep the old text in the history, on purpose. Removing it for good
+  is a procedure, not a verb: "Taking text out for good" above.
 - A shadow is read-only and uses SQLite's default journal mode (it is
   replaced whole on every sync); writable stores use WAL.
 - `bd import` of `cairn export --all` reproduces the export byte for byte
