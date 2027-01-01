@@ -899,7 +899,8 @@ def open_writer(args, start: Path, *, claim: bool = False) -> writermod.Writer:
                 *(p.strip() for p in os.environ.get(importer.ENV_PREFIXES, "").split(",") if p.strip())]
     return writermod.Writer(conn, actor=resolve_actor(args, start, claim=claim),
                   owner=git_config("user.email", start), issue_prefixes=prefixes,
-                  db_file=path, db_inode=inode)
+                  db_file=path, db_inode=inode,
+                  allow_credentials=os.environ.get("CAIRN_ALLOW_CREDENTIALS") == "1")
 
 
 def report_issues(args, writer: writermod.Writer, ids: Sequence[str], verb: str, extra: str = "",

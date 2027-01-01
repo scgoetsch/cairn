@@ -50,7 +50,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
 
-from . import admission, links, timeutil
+from . import admission, credentials, links, timeutil
 from .eventdata import APPEND_FIELDS, field_change_data
 from .importer import ISSUE_COLUMNS, body_hash
 from .queries import BLOCKING_TYPE, PARENT_TYPE, Snapshot
@@ -152,10 +152,12 @@ def uuid7() -> str:
 class Writer:
     def __init__(self, conn: sqlite3.Connection, *, actor: str, owner: Optional[str] = None,
                  issue_prefixes: Sequence[str] = (), clock=now_iso,
-                 db_file: Optional[Path] = None, db_inode: Optional[int] = None) -> None:
+                 db_file: Optional[Path] = None, db_inode: Optional[int] = None,
+                 allow_credentials: bool = False) -> None:
         if not actor:
             raise WriteRefused("no actor (set BEADS_ACTOR or pass --actor)")
         self.conn = conn
+        self.allow_credentials = allow_credentials
         self.actor = actor
         self.owner = owner or None
         self.prefix = get_meta(conn, "prefix") or ""
@@ -185,6 +187,21 @@ class Writer:
             self.conn.execute("ROLLBACK")
             raise
         self.conn.execute("COMMIT")
+
+    def _screen(self, **fields: Any) -> None:
+        """Refuse new text that holds a credential. Only what the caller wrote is looked at: a
+        rewrite that takes one out must pass, though the event keeps the old text."""
+        if self.allow_credentials:
+            return
+        for field, value in fields.items():
+            for text in value if isinstance(value, (list, tuple)) else (value,):
+                kind = credentials.found(text)
+                if kind:
+                    raise WriteRefused(
+                        f"the {field.replace('_', ' ')} seems to hold {kind}; nothing was written. What is stored "
+                        "here reaches git and is hard to take out again: leave the value out and say "
+                        "where it is kept. If it is not a credential, run the command again with "
+                        "CAIRN_ALLOW_CREDENTIALS=1")
 
     def _event(self, now: str, kind: str, data: Dict[str, Any], *,
                issue_id: Optional[str] = None, memory_key: Optional[str] = None) -> None:
@@ -290,6 +307,8 @@ class Writer:
                parent: Optional[str] = None, issue_id: Optional[str] = None,
                labels: Sequence[str] = (), assignee: Optional[str] = None,
                defer: Optional[str] = None) -> str:
+        self._screen(title=title, description=description, design=design, acceptance=acceptance,
+                     notes=notes, label=labels, assignee=assignee)
         defer_until = parse_when(defer) if defer else None
         if not title or not title.strip():
             raise WriteRefused("a title is required")
@@ -345,6 +364,9 @@ class Writer:
                set_metadata: Sequence[str] = (), unset_metadata: Sequence[str] = ()) -> None:
         """`force` overrides what bd >= 1.3 refuses without it: taking an in-progress issue
         from its holder, replacing notes that are there (bd >= 1.4), and what `close` refuses."""
+        self._screen(title=title, description=description, design=design, acceptance=acceptance,
+                     notes=notes, note=append_notes, label=add_labels, assignee=assignee,
+                     metadata=set_metadata)
         defer_until = parse_when(defer) if defer else None
         if notes is not None and append_notes is not None:
             raise WriteConflict("cannot specify both --notes and --append-notes")
@@ -516,6 +538,7 @@ class Writer:
         (measured), reason and all. Unless forced, refused as bd >= 1.3 refuses it: over an
         open `blocks` dependency, over an open child, and on an issue in progress under
         another actor."""
+        self._screen(reason=reason)
         with self.transaction() as now:
             row = self._issue(issue_id)
             if row["status"] == "closed":
@@ -585,6 +608,8 @@ class Writer:
         """Add or remove every label on every issue, all or nothing; (issue, label, whether it changed)."""
         if not all(label.strip() for label in labels):
             raise WriteRefused("an empty label")
+        if add:
+            self._screen(label=labels)
         out = []
         with self.transaction() as now:
             for issue_id in issue_ids:
@@ -622,6 +647,7 @@ class Writer:
     def comment(self, issue_id: str, text: str) -> str:
         if not text:
             raise WriteRefused("an empty comment")
+        self._screen(comment=text)
         with self.transaction() as now:
             self._issue(issue_id)
             comment_id = uuid7()
@@ -792,6 +818,7 @@ class Writer:
                                "deduplicated or updated")
         if not value:
             raise WriteRefused("an empty memory body")
+        self._screen(key=key, memory=value)
         with self.transaction() as now:
             bodies = {r["key"]: r["value"] for r in self.conn.execute(
                 "SELECT key, value FROM memories")}
@@ -835,6 +862,7 @@ class Writer:
     def verify(self, key: str, note: Optional[str] = None) -> None:
         """Record that a memory was checked and still holds. An event and nothing else: the body
         and updated_at are as they were, and the event travels in events.jsonl."""
+        self._screen(note=note)
         with self.transaction() as now:
             row = self.conn.execute("SELECT body_hash FROM memories WHERE key = ?", (key,)).fetchone()
             if row is None:

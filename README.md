@@ -562,6 +562,7 @@ always run from the directory that holds `.beads/`.
 | `CAIRN_DIR` | store directory, overriding the upward search |
 | `CAIRN_ISSUE_PREFIXES` | extra issue-id prefixes, comma-separated (see Memory links) |
 | `CAIRN_DEBUG` | print a traceback for an internal error |
+| `CAIRN_ALLOW_CREDENTIALS` | `1`: store text that looks like a password or key (see Known limits) |
 
 Git ignores everything in `.cairn/` except `config.json`, the one file there
 that is not derived, and the four tracked files when they live there (since 0.7.0):
@@ -879,6 +880,10 @@ done, 1 arguably stale, 1 a provenance reference that stays true.
 
 - `forget`, an overwrite and `delete` keep the old text in the history, on purpose. Removing it for good
   is a procedure, not a verb: "Taking text out for good" above.
+- Since 0.16.0 a write that holds an obvious password or key (a private key, a token of a known service, a
+  password in a URL, `token=...` with a random-looking value) is refused, exit 2, naming the field and the
+  kind and never the value. It knows those shapes only: a password in a sentence passes, and `init`,
+  `import`, `sync` and `merge` take in what the files hold. The refused text was still on your command line.
 - A shadow is read-only and uses SQLite's default journal mode (it is
   replaced whole on every sync); writable stores use WAL.
 - `bd import` of `cairn export --all` reproduces the export byte for byte
