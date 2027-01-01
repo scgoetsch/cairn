@@ -53,7 +53,7 @@ cairn shadow status      # progress against the exit criteria
 
 cairn ready [--json] [-n N] [-p P1] [-t bug] [--parent ID] [--include-deferred]
 cairn list  [--status=in_progress] [--all] [--json] [-n N]
-cairn blocked | show ID... | stats | where | check [--stale]
+cairn blocked | show ID... | stats | where | check [--stale] [--links]
 cairn search WORDS... [--issues | --memories] [--open] [-n N] [--json]   # ranked, BM25
 cairn memories [keyword] | recall KEY
 cairn memories --rank [keyword] [-n N] [--half-life D] [--recency-weight W] [--json]
@@ -714,7 +714,8 @@ Reads:
   U+2029 escaped as Go's encoding/json does. Measured on the workspace store
   (244 issues, 49 memories) from bd 1.1.2 and 1.3.1, and pinned against real bd
   by `RoundTripTest`. Consecutive exports of an unchanged store are equal.
-- `show --json` adds `dependents` and `comments`; bd's prints neither. Every key
+- `show --json` adds `dependents`, `comments` and, when a memory names the issue, `cited_by` (their
+  keys); bd's prints none of them. Every key
   bd prints is present with the same value.
 - `blocked_by` is sorted; bd's order is unspecified.
 - History (`events`) is append-only, enforced by triggers.
@@ -760,6 +761,18 @@ links are listed, not walked, and a link to a missing memory is shown. Not
 carried: `graph` (a Mermaid flowchart of the links, nothing reads it) and
 `stats` (a link census for curation; `cairn check` and `cairn stats` count the
 store); a memory's versions are `cairn history --memory`.
+
+Since 0.15.0 `cairn show ID` ends with the keys of the memories whose body names the issue, linked or
+bare. In a trial (2027-01-01, one made-up task whose lesson sat in such a memory, two models, 14 runs
+each way) agents got the right answer in 14 of 14 runs with the list and 5 of 14 without it, though
+their instructions told them to search.
+
+`cairn check --links` (0.15.0) also lists pairs of memories that look related and are not linked: first
+those where one names the other's key without brackets, then the ten that share the most rare words.
+It proposes and never writes: read both (`cairn recall`), and add the link, with its type, only if one
+helps the reader of the other. On the workspace store 6 of 10 deserved one. It cannot tell whether a
+link already there is right, and a pair you decided against is listed again next time. A memory with
+no links is not reported; many stand alone.
 
 A memory's earlier versions are in its events: `memory_set` and
 `memory_deleted` carry the body they replaced as `old_value` (since 0.4.1;

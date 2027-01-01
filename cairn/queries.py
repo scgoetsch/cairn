@@ -22,6 +22,7 @@ from __future__ import annotations
 import difflib
 import functools
 import json
+import re
 import sqlite3
 import uuid
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
@@ -586,6 +587,15 @@ def blocks_cycles(conn: sqlite3.Connection,
                 parent = work[-1][0]
                 low[parent] = min(low[parent], low[node])
     return sorted(found)
+
+
+def citing_memories(conn: sqlite3.Connection, issue_id: str) -> List[str]:
+    """Keys of the memories whose body names the issue, linked or bare; a child's id (x-1.2) does
+    not name its parent (x-1)."""
+    names = re.compile(rf"(?<![\w-]){re.escape(issue_id)}(?![\w-]|\.\d)")
+    return [r["key"] for r in conn.execute(
+        "SELECT key, value FROM memories WHERE instr(value, ?) ORDER BY key", (issue_id,))
+        if names.search(r["value"])]
 
 
 def check(conn: sqlite3.Connection) -> Dict[str, List[str]]:

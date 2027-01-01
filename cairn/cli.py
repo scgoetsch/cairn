@@ -27,7 +27,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence
 
 from . import PROG, __version__, cues, links, sync as syncmod, timeutil
-from .queries import (LINKED_OMITS, allocator_seed, Snapshot, check, events_lines, export_lines,
+from .queries import (LINKED_OMITS, allocator_seed, Snapshot, check, citing_memories, events_lines, export_lines,
                       history_events, memories, recall, stats)
 from .store import (replace, write_lf, GITIGNORE, SCHEMA_VERSION, STORE_DIRNAME, StoreError, db_path, find_store_dir,
                     get_meta, init_store, load_config, migrate, nearest_store_dir, open_db, open_writable)
@@ -46,7 +46,8 @@ class _Lazy:
 
 dolthistory, doltseed, importer, memgraph, prime, shadow = (
     _Lazy(n) for n in ("dolthistory", "doltseed", "importer", "memgraph", "prime", "shadow"))
-mergemod, searchmod, stalemod, writermod = (_Lazy(n) for n in ("merge", "search", "stale", "writer"))
+curate, mergemod, searchmod, stalemod, writermod = (
+    _Lazy(n) for n in ("curate", "merge", "search", "stale", "writer"))
 
 GLYPH = {"open": "○", "in_progress": "◐", "blocked": "●", "closed": "✓", "deferred": "❄"}
 LEGEND = "Status: ○ open  ◐ in_progress  ● blocked  ✓ closed  ❄ deferred"
@@ -403,7 +404,8 @@ SHOW_RULE = "─" * 60    # bd's line between issues in `show A B`
 def cmd_show(args, start: Path) -> int:
     # Several ids as bd 1.1.2 takes them (measured): a missing one is reported and skipped, the
     # exit is 1 only when none was found, and --json is one array of the issues found.
-    snap = Snapshot(connect(start), around=args.ids)      # only these issues: no whole-store load
+    conn = connect(start)
+    snap = Snapshot(conn, around=args.ids)      # only these issues: no whole-store load
     found = []
     for issue_id in args.ids:
         if issue_id in snap.issues:
@@ -418,6 +420,10 @@ def cmd_show(args, start: Path) -> int:
                                  "in the live database — try 'bd history <id>' to check"})
         return 1
     objs = {issue_id: snap.issue_object(issue_id, shape="show") for issue_id in found}
+    for issue_id, obj in objs.items():
+        keys = citing_memories(conn, issue_id)
+        if keys:
+            obj["cited_by"] = keys
     if args.json:
         emit_json([objs[issue_id] for issue_id in found])
         return 0
@@ -457,6 +463,10 @@ def print_issue(snap: Snapshot, issue_id: str, obj: Dict[str, Any]) -> None:
             for linked in obj[key]:
                 title = linked.get("title", "(missing)")
                 print(f"  {linked['dependency_type']}: {linked['id']} {title}")
+    if obj.get("cited_by"):
+        print("\nMEMORIES THAT NAME THIS ISSUE (cairn recall KEY)")
+        for key in obj["cited_by"]:
+            print(f"  {key}")
     for comment in obj.get("comments", []):
         print(f"\nCOMMENT {comment['created_at'][:10]} {comment['author'] or ''}\n")
         for line in comment["text"].splitlines():
@@ -693,6 +703,8 @@ def cmd_check(args, start: Path) -> int:
         # The checkout the store belongs to: through a worktree's redirect, the main one.
         stale = stalemod.stale_memories(conn, store_dir_or_fail(start).resolve().parent)
         result["stale"] = stale["stale"]
+    if args.links:
+        result["link_candidates"] = curate.link_candidates(conn)
     if args.json:
         emit_json(result)
         return 1 if result["errors"] else 0
@@ -709,12 +721,18 @@ def cmd_check(args, start: Path) -> int:
             print("ℹ paths not checked: git could not list this checkout's deleted files")
         if stale["unchecked"]:
             print(f"ℹ {stale['unchecked']} memories have no recorded write time and were not checked")
+    for pair in result.get("link_candidates", []):
+        why = ("is named there without a link" if pair["why"] == "named" else
+               f"shares {', '.join(pair['shared'])}")
+        print(f"🔗 {pair['a']} and {pair['b']} are not linked: "
+              + (f"the second {why}" if pair["why"] == "named" else f"each {why}"))
     counts = stats(conn)
     verdict = "✗ FAIL" if result["errors"] else "✓ OK"
     print(f"{verdict} — {counts['issues']} issues, {counts['dependencies']} dependencies, "
           f"{counts['memories']} memories, {counts['memory_edges']} memory links, "
           f"{len(result['errors'])} errors, {len(result['warnings'])} warnings"
-          + (f", {len(stale['stale'])} stale anchors" if stale is not None else ""))
+          + (f", {len(stale['stale'])} stale anchors" if stale is not None else "")
+          + (f", {len(result['link_candidates'])} link candidates" if args.links else ""))
     return 1 if result["errors"] else 0
 
 
@@ -1661,6 +1679,9 @@ def build_parser(only: Optional[str] = None) -> argparse.ArgumentParser:
     p.add_argument("--stale", action="store_true",
                    help="also list memories naming an issue closed, or a path git deleted, "
                         "after the memory last changed (does not change the exit code)")
+    p.add_argument("--links", action="store_true",
+                   help="also list pairs of memories that look related and are not linked, to read "
+                        "and judge (does not change the exit code)")
     p.set_defaults(func=cmd_check)
 
     p = sub.add_parser("cue", help="the memories that say they apply to this command or file "
